@@ -1,38 +1,13 @@
 {
   "repository": "frangled123/vectorcraft",
-  "source_sha": "9ef2749ece870b1e14483e5844337c5479e5aa04",
+  "source_sha": "4778fa016edb67f1c316bc967c5cec52679f3984",
   "version": "0.25.5",
-  "trigger": "refs/tags/fork-release/v0.25.5-attempt.1",
-  "status": "failure",
-  "run_id": "48971440567",
+  "trigger": "refs/tags/fork-release/v0.25.5-attempt.2",
+  "status": "running",
+  "run_id": "48979505426",
   "run_attempt": "1",
-  "run_url": "https://github.com/frangled123/vectorcraft/actions/runs/48971440567",
-  "updated_utc": "2026-12-12T13:19:51.582339+00:00",
-  "steps": {
-    "source": {
-      "outcome": "success",
-      "conclusion": "success"
-    },
-    "inputs": {
-      "outcome": "success",
-      "conclusion": "success"
-    },
-    "translations": {
-      "outcome": "failure",
-      "conclusion": "failure"
-    },
-    "build": {
-      "outcome": "skipped",
-      "conclusion": "skipped"
-    },
-    "packages": {
-      "outcome": "skipped",
-      "conclusion": "skipped"
-    },
-    "release": {
-      "outcome": "skipped",
-      "conclusion": "skipped"
-    }
-  },
+  "run_url": "https://github.com/frangled123/vectorcraft/actions/runs/48979505426",
+  "updated_utc": "2026-12-12T13:26:54.993695+00:00",
+  "steps": {},
   "assets": []
 }
