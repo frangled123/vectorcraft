@@ -8998,6 +8998,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "egui_kittest",
+ "fontique",
  "image",
  "log",
  "rustix 1.1.6",

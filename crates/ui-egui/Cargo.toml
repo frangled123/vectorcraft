@@ -107,6 +107,7 @@ web-time = "1"
 rustix = { workspace = true, features = ["std", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+fontique = "0.11.1"
 skrifa = "0.44"
 
 [dev-dependencies]
