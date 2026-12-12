@@ -3,11 +3,52 @@
   "source_sha": "4778fa016edb67f1c316bc967c5cec52679f3984",
   "version": "0.25.5",
   "trigger": "refs/tags/fork-release/v0.25.5-attempt.2",
-  "status": "running",
+  "status": "success",
   "run_id": "48979505426",
   "run_attempt": "1",
   "run_url": "https://github.com/frangled123/vectorcraft/actions/runs/48979505426",
-  "updated_utc": "2026-12-12T13:26:54.993695+00:00",
-  "steps": {},
-  "assets": []
+  "updated_utc": "2026-12-12T15:51:45.899986+00:00",
+  "steps": {
+    "source": {
+      "outcome": "success",
+      "conclusion": "success"
+    },
+    "inputs": {
+      "outcome": "success",
+      "conclusion": "success"
+    },
+    "translations": {
+      "outcome": "success",
+      "conclusion": "success"
+    },
+    "build": {
+      "outcome": "success",
+      "conclusion": "success"
+    },
+    "packages": {
+      "outcome": "success",
+      "conclusion": "success"
+    },
+    "release": {
+      "outcome": "success",
+      "conclusion": "success"
+    }
+  },
+  "assets": [
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 198,
+      "sha256": "3f28e9f5398052b18abe510fc53bebc87337cbd924770dd059d9a542d84ab60a"
+    },
+    {
+      "name": "nodus-0.25.5-macos-aarch64.dmg",
+      "size": 281571020,
+      "sha256": "e5a954c6bfbcf5a1564257fd164fb036f13306cff3b1a1e1505622e91644cf3f"
+    },
+    {
+      "name": "nodus-cli-0.25.5-macos-aarch64.zip",
+      "size": 96494489,
+      "sha256": "e053c3c28addc873da710c1650c67ed7dbda1ce757ce5a71d3f1a4e3f345233e"
+    }
+  ]
 }
