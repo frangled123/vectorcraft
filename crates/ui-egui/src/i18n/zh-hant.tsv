@@ -13374,7 +13374,7 @@ preflight-output	Screen	螢幕
 @msg	{_1} may not run commands in answer to a selection event: they could change the selection again	{_1} 不能響應選擇事件執行命令，以免再次更改選區
 @msg	{_1} must be called with new	必須用 new 呼叫 {_1}
 @msg	{_1} stopped: the document or the plug-in changed meanwhile: run it again	{_1} 已停止，期間文件或外掛已更改，請重新執行
-@msg	{_1} {note}	{_1}：{note}
+@msg	{_1} {note}	{_1} {note}
 @msg	{_1}: not a JSON object	{_1}：不是 JSON 物件
 @msg	{_1}: the folder's path is not valid Unicode	{_1}：資料夾路徑不是有效的 Unicode
 @msg	{_1}: the {_2} data does not give a press model	{_1}：{_2} 資料未提供印刷機型號

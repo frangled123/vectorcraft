@@ -457,7 +457,7 @@ pub fn message(lang: Lang, s: &str) -> String {
     i18n().message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
         "_1" | "_2" => liquify_skip_values(lang, s, m.captures).map(|(tool, kinds)| if key == "_1" { tool } else { kinds }),
-        "ident" => Some(value.to_string()),
+        "ident" | "folder" => Some(value.to_string()),
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
