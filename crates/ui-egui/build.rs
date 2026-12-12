@@ -22,6 +22,18 @@ use serde_json::Value;
 const MAX_CATALOG_BYTES: usize = 8 << 20;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(fork_ui_sans)");
+    println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR")
+    {
+        let path = std::path::PathBuf::from(dir).join("fonts/noto-sans-cjk-sc/NotoSansCJKsc-Regular.otf");
+        if let Ok(path) = path.canonicalize() {
+            println!("cargo::rerun-if-changed={}", path.display());
+            println!("cargo::rustc-env=FORK_UI_SANS={}", path.display());
+            println!("cargo::rustc-cfg=fork_ui_sans");
+        }
+    }
     if let Err(e) = pack_catalogs() {
         println!("cargo::error=packing the interface language catalogs: {e}");
     }
