@@ -37,6 +37,8 @@ struct FontSelection {
 impl FontSelection {
     fn fonts(&self) -> UiFonts<'static> {
         let fonts = ui_fonts().ui_language(self.language.code());
+        #[cfg(target_os = "macos")]
+        let fonts = crate::macos_ui_fonts::prefer(fonts, self.language.code());
         match &self.fetcher {
             Some(fetcher) => fonts.fetcher(Arc::clone(fetcher)),
             None => fonts,

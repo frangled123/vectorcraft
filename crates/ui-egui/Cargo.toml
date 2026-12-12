@@ -106,7 +106,11 @@ web-time = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+skrifa = "0.44"
+
 [dev-dependencies]
+skrifa = "0.44"
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # The path operation errors the untranslated-message report lists.

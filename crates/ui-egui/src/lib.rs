@@ -470,3 +470,5 @@ impl VectorcraftApp {
 }
 
 pub mod branding;
+#[cfg(any(target_os = "macos", test))]
+mod macos_ui_fonts;

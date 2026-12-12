@@ -2,7 +2,7 @@
   "repository": "frangled123/vectorcraft",
   "command": "vectorcraft",
   "app": "Nodus",
-  "version": "0.25.4",
+  "version": "0.25.5",
   "baseline": "eea899cf9bc815f297863f2f31054b2118777ddc",
   "upstream": "fdc42f4acd2a6a001038370d5b6a5a7b46e03b75",
   "rust": "1.100.0",

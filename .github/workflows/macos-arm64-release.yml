@@ -75,6 +75,7 @@ jobs:
           cargo check --locked --release --target aarch64-apple-darwin -p craft-proof 2>&1 | tee -a "$RUNNER_TEMP/fork-public-translations.log"
           cargo test --locked --release --target aarch64-apple-darwin -p vectorcraft-ui-egui --lib i18n:: 2>&1 | tee -a "$RUNNER_TEMP/fork-public-translations.log"
           cargo test --locked --release --target aarch64-apple-darwin -p vectorcraft-ui-egui --lib brand 2>&1 | tee -a "$RUNNER_TEMP/fork-public-translations.log"
+          cargo test --locked --release --target aarch64-apple-darwin -p vectorcraft-ui-egui --lib macos_interface_fonts -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/fork-public-interface-fonts.log"
       - name: Build thin ARM application and CLI, with ad-hoc signatures
         id: build
         run: packaging/macos/build-arm-local.sh 2>&1 | tee "$RUNNER_TEMP/fork-public-build.log"
