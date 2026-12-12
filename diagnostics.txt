@@ -1,0 +1,96 @@
+fork-public-inputs.log
+From https://github.com/storytold/craft-fonts
+ * branch            24784f1552471dad877558495d2f3acfc50430c5 -> FETCH_HEAD
+HEAD is now at 24784f1 Merge pull request #83 from storytold/fonts/figtree-variable
+From https://github.com/storytold/craft-i18n
+ * branch            e02939ef009218e81c44e8ec001fbb7603461de4 -> FETCH_HEAD
+HEAD is now at e02939e Merge pull request #216 from storytold/sync/photocraft-12403
+Verified pinned inputs and 80 font files with OFL notices
+
+fork-public-interface-fonts.log
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `vectorcraft-ui-egui` (lib test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.93s
+     Running unittests src/lib.rs (target/aarch64-apple-darwin/release/build/vectorcraft-ui-egui/f52fa6baa74e10c2/out/vectorcraft_ui_egui-f52fa6baa74e10c2)
+
+running 1 test
+zh-hans Regular ["SFNS-Regular", "Noto Sans CJK SC Regular", "Shippori Mincho Regular"]
+
+thread 'macos_ui_fonts::macos_interface_fonts' (331942) panicked at crates/ui-egui/src/macos_ui_fonts.rs:101:17:
+macOS PingFang collection unavailable
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test macos_ui_fonts::macos_interface_fonts ... FAILED
+
+failures:
+
+failures:
+    macos_ui_fonts::macos_interface_fonts
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7067 filtered out; finished in 0.33s
+
+error: test failed, to rerun pass `-p vectorcraft-ui-egui --lib`
+
+fork-public-translations.log
+test i18n::tests::menu_items_side_by_side_have_different_labels ... ok
+test i18n::tests::message_scan_decodes_rust_character_escapes ... ok
+test i18n::tests::message_scan_joins_a_literal_continued_on_the_next_line ... ok
+test i18n::tests::language_command_sets_the_preference ... ok
+test i18n::tests::message_scan_reads_error_helpers_and_variants ... ok
+test i18n::tests::message_scan_reads_locals_given_to_a_status ... ok
+test i18n::tests::message_scan_reads_map_err_closures ... ok
+test i18n::tests::message_scan_reads_messages_held_in_constants ... ok
+test i18n::tests::message_scan_reads_named_map_err_handlers ... ok
+test i18n::tests::message_scan_reads_past_raw_strings ... ok
+test i18n::tests::message_scan_reads_plugin_helpers ... ok
+test i18n::tests::message_scan_reads_raw_strings ... ok
+test i18n::tests::message_scan_reads_returns_and_tails_and_skips_locals ... ok
+test i18n::tests::message_scan_reads_script_interpreter_errors ... ok
+test i18n::tests::message_scan_reads_script_run_param_refusals ... ok
+test i18n::tests::message_scan_rejects_invalid_rust_escapes ... ok
+test i18n::tests::message_scan_skips_byte_and_c_strings ... ok
+test i18n::tests::message_scan_skips_calls_inside_string_literals ... ok
+test i18n::tests::message_scan_skips_test_modules_with_any_test_cfg ... ok
+test i18n::tests::message_scan_reads_constants_of_the_file_and_its_crate ... ok
+test i18n::tests::messages_translate_in_every_complete_language ... ok
+test i18n::tests::numbered_labels_translate_the_name_before_the_number ... ok
+test i18n::tests::persian_is_offered_and_a_saved_preference_restores_it ... ok
+test i18n::tests::pickers_name_file_types_in_the_interface_language ... ok
+test i18n::tests::rows_use_the_terms_of_their_language ... ok
+test i18n::tests::fork_chinese_catalogs_cover_current_dynamic_menus_and_messages ... ok
+test i18n::tests::save_panel_file_types_are_in_complete_catalogs ... ok
+test i18n::tests::script_warning_off_question_is_translated ... ok
+test i18n::tests::strings_the_ui_shows_are_in_every_complete_catalog ... ok
+test i18n::tests::schema_phrases_hold_what_the_schema_error_says ... ok
+test i18n::tests::undo_scan_reads_raw_step_names ... ok
+test i18n::tests::message_translations_keep_their_english_edges ... ok
+test i18n::tests::unpacking_rejects_a_catalog_that_does_not_match_its_record ... ok
+test i18n::tests::the_engine_follows_the_interface_language ... ok
+test i18n::tests::untranslated_report_checks_the_profile_question_words ... ok
+test i18n::tests::web_offers_a_language_only_when_its_scripts_have_a_face ... ok
+test i18n::tests::web_offers_arabic_with_the_served_arabic_face ... ok
+test i18n::tests::web_serves_a_face_for_every_offered_language ... ok
+test i18n::tests::untranslated_report_checks_every_message_crate ... ok
+test i18n::tests::untranslated_report ... ok
+
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 7013 filtered out; finished in 6.32s
+
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `vectorcraft-ui-egui` (lib test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 3.92s
+     Running unittests src/lib.rs (target/aarch64-apple-darwin/release/build/vectorcraft-ui-egui/f52fa6baa74e10c2/out/vectorcraft_ui_egui-f52fa6baa74e10c2)
+
+running 5 tests
+test branding::fork_release_tests::updates_use_the_fork_and_accept_the_packaged_artifact_stem ... ok
+test branding::tests::fork_labels_localize_without_renaming_upstream_or_user_content ... ok
+test branding::tests::product_names_change_after_translation_but_normal_text_stays_borrowed ... ok
+test branding::fork_release_tests::macos_declares_every_registered_interface_language ... ok
+test brand::tests::the_icon_is_not_the_transparent_fallback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 7063 filtered out; finished in 0.01s
+
