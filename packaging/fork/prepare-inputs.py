@@ -25,7 +25,7 @@ def checkout(repository, sha):
 
 fonts = checkout('craft-fonts', spec['fonts'])
 count = 0
-for manifest in ['manifest.txt', 'simplified-chinese-manifest.txt']:
+for manifest in ['manifest.txt', 'simplified-chinese-manifest.txt', 'latin-manifest.txt']:
     for line in (fonts/'fonts'/manifest).read_text().splitlines():
         if not line.strip() or line.startswith('#'):
             continue

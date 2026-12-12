@@ -3,13 +3,15 @@
 //! - **Paths** are matched anchor by anchor ([`PathPair`]): subpaths paired in order (a missing
 //!   one grows out of a point), resampled to equal anchor counts, closed ones turned to the same
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
-//!   tool clicked.
+//!   tool clicked. An open subpath paired with a closed one runs along itself and back as a
+//!   closed one; a key that is a single point takes the other key's open or closed state.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
-//!   bearing and rotation that brushes read interpolate; what can't
+//!   bearing, rotation and wheel that brushes read interpolate; what can't
 //!   (caps, joins, brushes, fonts, symbols, text content) switches halfway.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
-//!   out of the other group's centre. Compound paths stay compound paths.
+//!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
+//!   is a plain path.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
@@ -19,13 +21,14 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
-use vectorcraft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 
-use crate::appearance::{AngleProfile, Appearance, AppearanceItem, Dash, PressureProfile, StrokeLayer, WidthProfile};
+use crate::appearance::{AngleProfile, Appearance, AppearanceItem, Dash, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile};
 use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use crate::node::{Node, NodeId, NodeKind};
+use crate::node::{LiveShape, Node, NodeId, NodeKind};
 use crate::text::TextObject;
 
 // =====================================================================================
@@ -45,7 +48,24 @@ fn lerp_f64(x: f64, y: f64, t: f64) -> f64 {
     x + (y - x) * t
 }
 
-/// `like` with every stop painting `c`, linked as the solid is (`swatch` at `tint`).
+/// The process plates between two stops linked to one spot swatch: each of C, M, Y and K in turn,
+/// a stop without plates counting as none of each. The ends keep their own plates.
+fn lerp_plates(a: Option<[f32; 4]>, b: Option<[f32; 4]>, t: f32) -> Option<[f32; 4]> {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    if a.is_none() && b.is_none() {
+        return None;
+    }
+    let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+    Some(std::array::from_fn(|i| lerp_f32(a[i], b[i], t)))
+}
+
+/// `like` with every stop painting `c`, linked as the solid is (`swatch` at `tint`), with no
+/// process plates (a solid has none).
 fn solid_gradient(c: Color, swatch: Option<&str>, tint: f32, like: &Gradient) -> Gradient {
     let mut g = like.clone();
     for s in &mut g.stops {
@@ -53,16 +73,22 @@ fn solid_gradient(c: Color, swatch: Option<&str>, tint: f32, like: &Gradient) ->
         s.opacity = 1.0;
         s.swatch = swatch.map(str::to_string);
         s.tint = tint;
+        s.plates = None;
     }
     g
 }
 
-/// The swatch and tint `g` paints at `t`: a stop's own link, or the shared swatch of the two stops
-/// around `t` at the tint between theirs (unlinked when they differ), as [`Gradient::sample_with`] walks.
-fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32) {
-    let stops = &g.stops;
-    let link = |s: &GradientStop| (s.swatch.clone(), s.tint);
-    let Some(first) = stops.first() else { return (None, 1.0) };
+/// The swatch, tint and process plates `g` paints at `t`: a stop's own link, or the shared swatch
+/// of the two stops around `t` at the tint and plates between theirs (unlinked when they differ),
+/// as [`Gradient::sample_with`] walks.
+fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
+    link_in(&g.stops, t)
+}
+
+/// [`link_at`] of a gradient's `stops`.
+fn link_in(stops: &[GradientStop], t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
+    let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates);
+    let Some(first) = stops.first() else { return (None, 1.0, None) };
     if t <= first.offset {
         return link(first);
     }
@@ -74,25 +100,42 @@ fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32) {
             let m = a.midpoint.clamp(0.01, 0.99);
             let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
             return match (&a.swatch, &b.swatch) {
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(a.tint, b.tint, v)),
                 _ if v <= 0.0 => link(a),
                 _ if v >= 1.0 => link(b),
-                _ => (None, 1.0),
+                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(a.tint, b.tint, v), lerp_plates(a.plates, b.plates, v)),
+                _ => (None, 1.0, None),
             };
         }
     }
-    stops.last().map_or((None, 1.0), link)
+    stops.last().map_or((None, 1.0, None), link)
 }
 
-/// `g` with its stops at `offsets`, each painting what `g` paints there (midpoints centred).
+/// How close two places a gradient changes are for [`common_stops`] to give them one stop (two
+/// where either gradient steps there: two of its stops at the same offset).
+const STEP: f32 = 1e-4;
+
+/// `g` with its stops at `offsets`, each painting what `g` paints there (midpoints centred). An
+/// offset given twice is a step: the second stop paints what `g` steps to there (the last of its
+/// stops at one offset within [`STEP`] of it), or what it paints there when it does not step.
 fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
     let mut out = g.clone();
     out.stops = offsets
         .iter()
-        .map(|&o| {
-            let (color, opacity) = g.sample_keep_model(o);
-            let (swatch, tint) = link_at(g, o);
-            GradientStop { opacity, swatch, tint, ..GradientStop::new(o, color) }
+        .enumerate()
+        .map(|(i, &o)| {
+            let after = i.checked_sub(1).and_then(|j| offsets.get(j)) == Some(&o);
+            let stepped =
+                if after { g.stops.windows(2).rfind(|w| w[0].offset == w[1].offset && (w[0].offset - o).abs() < STEP).map(|w| &w[1]) } else { None };
+            match stepped {
+                Some(s) => {
+                    GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
+                }
+                None => {
+                    let (color, opacity) = g.sample_keep_model(o);
+                    let (swatch, tint, plates) = link_at(g, o);
+                    GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
+                }
+            }
         })
         .collect();
     out
@@ -111,7 +154,7 @@ fn gradient_breaks(g: &Gradient, out: &mut Vec<f32>) {
 }
 
 /// Two gradients of one kind with the same number of stops: as they are when the counts match,
-/// else both resampled at every place either changes.
+/// else both resampled at every place either changes, with two stops where either steps.
 fn common_stops(a: &Gradient, b: &Gradient) -> Option<(Gradient, Gradient)> {
     if a.kind != b.kind {
         return None;
@@ -127,8 +170,22 @@ fn common_stops(a: &Gradient, b: &Gradient) -> Option<(Gradient, Gradient)> {
     gradient_breaks(b, &mut offs);
     offs.retain(|o| o.is_finite());
     offs.sort_by(f32::total_cmp);
-    offs.dedup_by(|x, y| (*x - *y).abs() < 1e-4);
-    Some((resample_stops(a, &offs), resample_stops(b, &offs)))
+    offs.dedup_by(|x, y| (*x - *y).abs() < STEP);
+    let mut steps: Vec<f32> =
+        [a, b].into_iter().flat_map(|g| g.stops.windows(2).filter(|w| w[1].offset == w[0].offset).map(|w| w[0].offset)).collect();
+    steps.sort_by(f32::total_cmp);
+    let mut at = Vec::with_capacity(offs.len() + steps.len());
+    let mut k = 0;
+    for o in offs {
+        at.push(o);
+        while steps.get(k).is_some_and(|&s| s <= o - STEP) {
+            k += 1;
+        }
+        if steps.get(k).is_some_and(|&s| (s - o).abs() < STEP) {
+            at.push(o);
+        }
+    }
+    Some((resample_stops(a, &at), resample_stops(b, &at)))
 }
 
 fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<GradientPaint> {
@@ -139,16 +196,18 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<Gradien
         .iter()
         .zip(&gb.stops)
         .map(|(sa, sb)| {
-            // Stops on two tints of one swatch stay linked to it, as solids do (#3234).
-            let (swatch, tint) = match (&sa.swatch, &sb.swatch) {
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(sa.tint, sb.tint, t)),
-                _ => (None, 1.0),
+            // Stops on two tints of one swatch stay linked to it, as solids do (#3234), and keep
+            // the process plates printed with it.
+            let (swatch, tint, plates) = match (&sa.swatch, &sb.swatch) {
+                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(sa.tint, sb.tint, t), lerp_plates(sa.plates, sb.plates, t)),
+                _ => (None, 1.0, None),
             };
             GradientStop {
                 opacity: lerp_f32(sa.opacity, sb.opacity, t),
                 midpoint: lerp_f32(sa.midpoint, sb.midpoint, t),
                 swatch,
                 tint,
+                plates,
                 ..GradientStop::new(lerp_f32(sa.offset, sb.offset, t), lerp_color(&sa.color, &sb.color, t))
             }
         })
@@ -348,7 +407,7 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
     let pairs = paired_samples(x.map(|p| p.points.as_slice()), y.map(|p| p.points.as_slice()), |f| read(x, f), |f| read(y, f), clean);
     // Whole turns that bring the two angles within half a turn of each other at the first position.
     let d0 = pairs.first().map_or(0.0, |&(_, a, b)| b - a);
-    let turns = vectorcraft_geom::normalize_deg(d0) - d0;
+    let turns = craft_geom::normalize_deg(d0) - d0;
     let value = |a: f64, b: f64| a + (b - a + turns) * t;
     // Both curves are straight between two positions; samples are added where the steps turn
     // through 90° or more between them, since `AngleProfile::from_samples` joins neighbours the
@@ -373,8 +432,8 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
 }
 
 /// Interpolate a stroke's paint, weight, opacity, miter limit, dashes, arrowhead scale, width
-/// profile and the pen pressure, tilt, bearing and rotation its brush reads into `o` (a copy of
-/// the nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway).
+/// profile and the pen pressure, tilt, bearing, rotation and wheel its brush reads into `o` (a
+/// copy of the nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway).
 fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
     let tf = t as f32;
     o.paint = lerp_paint(&x.paint, &y.paint, tf);
@@ -388,6 +447,7 @@ fn lerp_stroke(o: &mut StrokeLayer, x: &StrokeLayer, y: &StrokeLayer, t: f64) {
     o.tilt = lerp_pressure(x.tilt.as_ref(), y.tilt.as_ref(), t);
     o.bearing = lerp_angle(x.bearing.as_ref(), y.bearing.as_ref(), t);
     o.rotation = lerp_angle(x.rotation.as_ref(), y.rotation.as_ref(), t);
+    o.wheel = lerp_pressure(x.wheel.as_ref(), y.wheel.as_ref(), t);
 }
 
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
@@ -465,25 +525,107 @@ pub fn lerp_affine(x: Affine, y: Affine, t: f64) -> Affine {
 // Path interpolation
 // =====================================================================================
 
-/// Grow a subpath to `n` anchors by splitting its longest segments.
+/// Grow a subpath to `n` anchors (at most 20,000 more) by splitting its segments into parts of
+/// equal length, each new anchor going to the segment whose parts are longest, so they spread
+/// evenly along it.
 fn grow(sp: &mut SubPath, n: usize) {
-    let mut guard = 0;
-    while sp.anchors.len() < n && guard < 20_000 {
-        guard += 1;
-        if sp.segment_count() == 0 {
-            match sp.anchors.last().copied() {
-                Some(a) => sp.anchors.push(Anchor::corner(a.p)),
-                None => return,
-            }
-            continue;
+    let n = n.min(sp.anchors.len() + 20_000);
+    if sp.anchors.len() >= n {
+        return;
+    }
+    let Some(last) = sp.anchors.last().copied() else { return };
+    if sp.segment_count() == 0 {
+        while sp.anchors.len() < n {
+            sp.anchors.push(Anchor::corner(last.p));
         }
-        let seg = (0..sp.segment_count())
-            .max_by(|i, j| {
-                let (ci, cj) = (sp.segment(*i), sp.segment(*j));
-                (ci.p3 - ci.p0).hypot().total_cmp(&(cj.p3 - cj.p0).hypot())
-            })
-            .unwrap_or(0);
-        sp.insert_anchor(seg, 0.5);
+        return;
+    }
+    let lens: Vec<f64> = (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-4)).collect();
+    let mut parts = vec![1usize; lens.len()];
+    for _ in sp.anchors.len()..n {
+        let seg = (0..lens.len()).max_by(|&i, &j| (lens[i] / parts[i] as f64).total_cmp(&(lens[j] / parts[j] as f64))).unwrap_or(0);
+        if let Some(k) = parts.get_mut(seg) {
+            *k += 1;
+        }
+    }
+    // Split from the last segment back, so the segments before keep their indices. Each split
+    // cuts the first of `left` equal lengths off what remains of the segment.
+    for (seg, &k) in parts.iter().enumerate().rev() {
+        for left in (2..=k).rev() {
+            let at = seg + k - left;
+            let c = sp.segment(at);
+            let t = c.inv_arclen(c.arclen(1e-4) / left as f64, 1e-4);
+            sp.insert_anchor(at, if t.is_finite() && t > 0.0 && t < 1.0 { t } else { 1.0 / left as f64 });
+        }
+    }
+}
+
+/// Run open subpath `open` from its end nearer the start of `closed`, each measured within its
+/// own box scaled to unit size (as [`best_rotation`] compares them). When both ends are equally
+/// near, it runs from the end with the smaller x (then the smaller y). `o` turns with it.
+fn face_start(open: &mut SubPath, o: &mut Orient, closed: &SubPath) {
+    let (q, c) = (normalised(open), normalised(closed));
+    if let (Some(&first), Some(&last), Some(&start)) = (q.first(), q.last(), c.first()) {
+        let (to_last, to_first) = ((last - start).hypot2(), (first - start).hypot2());
+        let flip = if (to_last - to_first).abs() <= 1e-9 { (last.x, last.y) < (first.x, first.y) } else { to_last < to_first };
+        if flip {
+            open.reverse();
+            o.reverse();
+        }
+    }
+}
+
+/// Pad a subpath to `n` anchors with anchors on its last one, joined to it by segments of no
+/// length, so that its shape stays as it is (the last anchor's out handle moves to the last pad).
+fn pad(sp: &mut SubPath, n: usize) {
+    let len = sp.anchors.len();
+    let Some(last) = sp.anchors.last_mut().filter(|_| len < n) else { return };
+    let h_out = std::mem::replace(&mut last.h_out, last.p);
+    let fill = Anchor::corner(last.p);
+    sp.anchors.extend(std::iter::repeat_n(fill, n - len));
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = h_out;
+    }
+}
+
+/// Turn an open subpath into a closed one that runs along it and back again, so that it pairs
+/// with a closed subpath: every step between them stays closed and can start where they match.
+fn out_and_back(sp: &mut SubPath) {
+    let n = sp.anchors.len();
+    if sp.closed || n < 2 {
+        return;
+    }
+    let back: Vec<Anchor> = sp.anchors.get_range(1..n - 1).unwrap_or_default().iter().rev().map(|a| a.reversed()).collect();
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = l.h_in;
+    }
+    if let Some(f) = sp.anchors.first_mut() {
+        f.h_in = f.h_out;
+    }
+    sp.anchors.extend(back);
+    sp.closed = true;
+}
+
+/// Where `sp` sits when everything it draws is one point (a one-click path), or `None` when it
+/// draws more. A one-anchor path has no segments, open or closed, so none of its handles count; an
+/// open path's first incoming and last outgoing handles draw nothing and are not counted either. A
+/// path with no anchors is a point at the origin.
+fn point_of(sp: &SubPath) -> Option<Point> {
+    let Some(f) = sp.anchors.first() else {
+        return Some(Point::ZERO);
+    };
+    if sp.segment_count() == 0 {
+        return Some(f.p);
+    }
+    let last = sp.anchors.len() - 1;
+    let drawn = |i: usize, a: &Anchor| a.p == f.p && (a.h_in == f.p || (!sp.closed && i == 0)) && (a.h_out == f.p || (!sp.closed && i == last));
+    sp.anchors.iter().enumerate().all(|(i, a)| drawn(i, a)).then_some(f.p)
+}
+
+/// Put every anchor of `sp`, handles included, at `p`.
+fn collapse_to(sp: &mut SubPath, p: Point) {
+    for a in &mut sp.anchors {
+        (a.p, a.h_in, a.h_out) = (p, p, p);
     }
 }
 
@@ -511,6 +653,41 @@ fn reverse_closed(sp: &mut SubPath) {
     sp.anchors.rotate_right(1);
 }
 
+fn picked_open_end(path: &PathData, at: Option<(usize, usize)>) -> Option<bool> {
+    let (subpath, anchor) = at?;
+    let sp = path.subpaths.get(subpath)?;
+    let last = sp.anchors.len().checked_sub(1)?;
+    (!sp.closed && last > 0 && (anchor == 0 || anchor == last) && point_of(sp).is_none()).then_some(anchor == last)
+}
+
+/// Choose one direction for each entirely open key, so its contours keep their relative winding
+/// and one oriented stroke still fits them all. A picked end sets that key's direction.
+fn open_key_turns(a: &PathData, b: &PathData, la: Option<(usize, usize)>, lb: Option<(usize, usize)>) -> Option<(bool, bool)> {
+    if a.subpaths.iter().chain(&b.subpaths).any(|sp| sp.closed) {
+        return None;
+    }
+    let (pa, pb) = (picked_open_end(a, la), picked_open_end(b, lb));
+    let (mut ta, mut tb) = (pa.unwrap_or(false), pb.unwrap_or(false));
+    if pa.is_none() || pb.is_none() {
+        // For endpoint pairs the dot product compares the summed squared distances. It also
+        // distinguishes separated collinear paths whose ordinary distance sums tie.
+        let chord = |sp: &SubPath| match (sp.anchors.first(), sp.anchors.last()) {
+            (Some(start), Some(end)) => end.p - start.p,
+            _ => Vec2::ZERO,
+        };
+        let dot: f64 = a.subpaths.iter().zip(&b.subpaths).map(|(a, b)| chord(a).dot(chord(b))).sum();
+        let aligned_dot = if ta == tb { dot } else { -dot };
+        if aligned_dot < 0.0 {
+            if pb.is_some() {
+                ta = !ta;
+            } else {
+                tb = !tb;
+            }
+        }
+    }
+    Some((ta, tb))
+}
+
 /// How a key's subpaths were turned for its blend, so that its stroke's profiles, pen
 /// recordings and arrowheads turn with it: position `u` along the turned subpath is position
 /// `start + u` (`start - u` when `reversed`) along the key's own, wrapping round a closed one.
@@ -519,6 +696,9 @@ struct Orient {
     start: f64,
     reversed: bool,
     closed: bool,
+    /// An open subpath turned (as above) and then run along itself and back ([`out_and_back`]):
+    /// where that closed path now starts, as a fraction of its length.
+    fold: Option<f64>,
 }
 
 impl Orient {
@@ -528,7 +708,10 @@ impl Orient {
 
     /// The subpath now starts at the fraction `f` of its length.
     fn rotate(&mut self, f: f64) {
-        self.start += if self.reversed { -f } else { f };
+        match &mut self.fold {
+            Some(s) => *s = (*s + f).rem_euclid(1.0),
+            None => self.start += if self.reversed { -f } else { f },
+        }
     }
 
     /// The subpath now runs the other way.
@@ -557,12 +740,16 @@ impl Orient {
     }
 
     fn is_identity(&self) -> bool {
-        !self.reversed && self.seam() == 0.0
+        !self.reversed && self.seam() == 0.0 && self.fold.is_none()
     }
 
     /// Whether two subpaths were turned alike, so one stroke along both turns the same way.
     fn same_turn(&self, o: &Self) -> bool {
-        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9
+        let fold = match (self.fold, o.fold) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
     }
 }
 
@@ -606,12 +793,156 @@ fn reoriented<V: Copy>(points: &[(f64, V)], o: Orient, at: impl Fn(f64) -> V, wr
     out
 }
 
-/// A key's stroke read along its subpath turned as `o` says: its width profile (whose sides swap
-/// when reversed), pen pressure, tilt, bearing and rotation, and on a reversed open path its
-/// arrowheads.
-fn reorient_stroke(s: &mut StrokeLayer, o: Orient) {
+/// Gradient `g` laid along a closed subpath that now starts at fraction `s` of its length: the
+/// part from `s` on runs first, then the part before it, stepping where the old start now falls.
+/// The stops follow its colors as [`Gradient::span`] reads them, mixed linearly, and run once.
+/// One of `g`'s own stops keeps its swatch link (each stop of a step its own), and a stop between
+/// two of them the link [`link_at`] reads there.
+fn gradient_from(g: &Gradient, s: f32) -> Gradient {
+    // A hue gradient that reflects unrolls through its curve, whose stops have no links: the links
+    // come from its own stops unrolled as a Classic gradient's, which keep them.
+    let hue_reflect = g.is_spread() && g.spread == GradientSpread::Reflect && g.method.is_hue();
+    let classic = hue_reflect.then(|| Gradient { method: GradientMethod::Classic, ..g.clone() });
+    let g = g.unrolled();
+    let mut own = classic.as_ref().map_or_else(|| g.stops.clone(), |c| c.unrolled().stops.clone());
+    own.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    let mut stops = Vec::new();
+    // The part from `s` to the end runs first, then the part up to `s`.
+    for (from, to, at) in [(s, 1.0, 0.0), (0.0, s, 1.0 - s)] {
+        // The first of `own` not yet matched: the parts' stops run in order, so the links are
+        // found in one pass.
+        let mut j = 0;
+        for (k, st) in g.span(from, to).stops.into_iter().enumerate() {
+            let p = from + (to - from) * st.offset;
+            while own.get(j).is_some_and(|o| o.offset <= p - STEP) {
+                j += 1;
+            }
+            let same = |i: usize| own.get(i).is_some_and(|o| o.color == st.color && o.opacity == st.opacity);
+            let near = (j..own.len()).take_while(|&i| own.get(i).is_some_and(|o| o.offset < p + STEP));
+            let mut hit = near.clone().find(|&i| same(i));
+            // A part starting on a step starts with the color after it, so its first stop takes
+            // the link of the step's last stop of that color.
+            if k == 0
+                && let Some(at) = hit.and_then(|i| own.get(i)).map(|o| o.offset)
+            {
+                hit = near.filter(|&i| own.get(i).is_some_and(|o| o.offset == at) && same(i)).last().or(hit);
+            }
+            let (swatch, tint, plates) = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
+                Some((i, o)) => {
+                    j = i + 1;
+                    (o.swatch.clone(), o.tint, o.plates)
+                }
+                None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), p),
+            };
+            stops.push(GradientStop { offset: at + (to - from) * st.offset, swatch, tint, plates, ..st });
+        }
+    }
+    Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..g.into_owned() }
+}
+
+fn dash_phases_agree(values: &[f64], period: f64) -> bool {
+    values.first().is_some_and(|&a| {
+        values.iter().all(|&b| {
+            let r = (b - a).rem_euclid(period);
+            r.is_finite() && r.min(period - r) <= 1e-6
+        })
+    })
+}
+
+fn dash_period(d: &Dash) -> f64 {
+    let entries = d.pattern.len() * if d.pattern.len() % 2 == 1 { 2 } else { 1 };
+    d.pattern.iter().cycle().take(entries).sum()
+}
+
+fn exact_dashes_allow_turn(node: &Node, path: &PathData) -> bool {
+    let mut lengths: Option<Vec<f64>> = None;
+    node.appearance.items.iter().all(|item| {
+        let AppearanceItem::Stroke(stroke) = item else { return true };
+        let Some(dash) = stroke.dash.as_ref().filter(|d| d.is_dashed() && d.offset.is_finite() && !d.align_corners) else { return true };
+        let period = dash_period(dash);
+        if !period.is_finite() {
+            return true;
+        }
+        let lengths = lengths.get_or_insert_with(|| path.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect());
+        let offsets = dash_offsets(dash, Orient { start: 1.0, reversed: true, ..Orient::default() }, lengths);
+        dash_phases_agree(lengths, period) && dash_phases_agree(&offsets, period)
+    })
+}
+
+/// Required dash offsets, using the same arithmetic for the guard and the stroke transform.
+fn dash_offsets(d: &Dash, o: Orient, lens: &[f64]) -> Vec<f64> {
+    // Where along the key's own subpath the turned one starts (a closed one wraps round). A
+    // closed one reversed from its own start runs back from its end.
+    let at = match (o.closed, o.seam()) {
+        (true, s) if s == 0.0 && o.reversed => 1.0,
+        (true, s) => s,
+        (false, _) => o.start,
+    };
+    let first = d.pattern.first().copied().unwrap_or(0.0);
+    let offset = |len: f64| if o.reversed { first - at * len - d.offset } else { d.offset + at * len };
+    lens.iter().map(|&len| offset(len)).collect()
+}
+
+/// Dash pattern `d` read along subpaths of lengths `lens` turned as `o` says. Reversed, the
+/// pattern runs backwards: from the start of a dash, that is the dash and then the other entries
+/// in reverse order. Exact dashes also start where the turned subpaths now start. The pattern
+/// restarts on every subpath at the one offset, so the offset moves only when every subpath needs
+/// the same one (as subpaths whose lengths differ by whole periods do); dashes fitted to corners
+/// ignore the offset, which stays as it is. A dash pattern starts once per subpath, so on a closed
+/// subpath started elsewhere the dashes match the key's as far as its own start, and past it run
+/// on without restarting there.
+fn reorient_dash(d: &mut Dash, o: Orient, lens: &[f64]) {
+    if !d.is_dashed() || !d.offset.is_finite() {
+        return;
+    }
+    let mut pat = d.pattern.clone();
+    // An odd pattern repeats twice per period (dash, gap, dash / gap, dash, gap).
+    if pat.len() % 2 == 1 {
+        pat.extend_from_within(..);
+    }
+    let period = dash_period(d);
+    let offsets = dash_offsets(d, o, lens);
+    let agree = dash_phases_agree(&offsets, period);
+    if o.reversed {
+        if let Some(rest) = pat.get_mut(1..) {
+            rest.reverse();
+        }
+        d.pattern = pat;
+    }
+    if let Some(&off) = offsets.first().filter(|_| agree && !d.align_corners) {
+        d.offset = off;
+    }
+}
+
+/// A key's stroke read along its subpaths turned as `o` says (`lens`: their lengths): its width
+/// profile (whose sides swap when reversed), pen pressure, tilt, bearing, rotation and wheel, its
+/// dashes, a gradient along the path or across it (whose sides swap when reversed). Its arrowheads
+/// stay as they are.
+fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
     if o.is_identity() {
         return;
+    }
+    if let Some(d) = &mut s.dash {
+        reorient_dash(d, o, lens);
+    }
+    let along = s.gradient_mode == StrokeGradientMode::Along;
+    if s.path_gradient().is_some()
+        && let Paint::Gradient(g) = &mut s.paint
+    {
+        let start = along && o.seam() > 0.0;
+        if start {
+            g.gradient = gradient_from(&g.gradient, o.seam() as f32);
+        }
+        // Stops that reflect an even number of times read the same either way.
+        let (spread, runs) = g.gradient.painted_spread();
+        let reverse = o.reversed && !(spread == GradientSpread::Reflect && runs % 2 == 0);
+        if reverse {
+            g.gradient.reverse();
+        }
+        if start || reverse {
+            // The turned gradient is no longer the swatch's.
+            g.swatch = None;
+        }
     }
     let same = |v: f64| v;
     if let Some(p) = &mut s.profile {
@@ -634,7 +965,7 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient) {
         let out = reoriented(&pts, o, |f| p.at(f), |v| v, |(l, r)| (r, l));
         p.points = out.into_iter().map(|(t, (l, r))| (t, l, r)).collect();
     }
-    for p in [&mut s.pressure, &mut s.tilt].into_iter().flatten() {
+    for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
         let out = reoriented(&p.points, o, |f| p.at(f), same, same);
         p.points = out;
     }
@@ -648,20 +979,109 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient) {
         let out = reoriented(&p.points, o, |f| p.unwrapped_at(f), |v| v + turns, same);
         p.points = out;
     }
-    if o.reversed && !o.closed {
-        std::mem::swap(&mut s.start_arrow, &mut s.end_arrow);
-        s.arrow_scale = (s.arrow_scale.1, s.arrow_scale.0);
+    if let Some(seam) = o.fold {
+        fold_stroke(s);
+        let doubled: Vec<f64> = lens.iter().map(|l| 2.0 * l).collect();
+        reorient_stroke(s, Orient { start: seam, closed: true, ..Orient::default() }, &doubled);
     }
 }
 
-/// `n` with every stroke read along its subpaths turned as `o` says.
+/// Samples along a subpath read along it and back again ([`out_and_back`]): the first half runs
+/// them at half the spacing, the second half runs them backwards (`flip` applied). Samples at the
+/// subpath's ends (read with `at` where there are none) keep the values held past the first and
+/// last samples, and the step `flip` makes where the subpath turns back.
+fn folded<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, flip: impl Fn(V) -> V) -> Vec<(f64, V)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    // An added end sample comes with a copy of the sample next to it, so the held value runs on its
+    // own and does not change the curve through the samples.
+    let mut pts = Vec::with_capacity(points.len() + 4);
+    if let Some(&first) = points.first().filter(|p| p.0 > 0.0) {
+        pts.extend([(0.0, at(0.0)), first]);
+    }
+    pts.extend_from_slice(points);
+    if let Some(&last) = points.last().filter(|p| p.0 < 1.0) {
+        pts.extend([last, (1.0, at(1.0))]);
+    }
+    let out = pts.iter().map(|&(t, v)| (t / 2.0, v));
+    let back = pts.iter().rev().map(|&(t, v)| (1.0 - t / 2.0, flip(v)));
+    out.chain(back).collect()
+}
+
+/// A stroke read along its open subpath and back again, as [`out_and_back`] runs the subpath:
+/// its width profile (sides swapped on the way back), pen recordings and a gradient along the path
+/// run out and back. Its dashes run on along the doubled length.
+fn fold_stroke(s: &mut StrokeLayer) {
+    if s.path_gradient().is_some()
+        && s.gradient_mode == StrokeGradientMode::Along
+        && let Paint::Gradient(g) = &mut s.paint
+    {
+        g.gradient = Gradient { spread: GradientSpread::Reflect, repeats: 2, ..g.gradient.unrolled().into_owned() };
+        g.swatch = None;
+    }
+    if let Some(p) = &mut s.profile {
+        let pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+        p.points = folded(&pts, |f| p.at(f), |(l, r)| (r, l)).into_iter().map(|(t, (l, r))| (t, l, r)).collect();
+    }
+    for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
+        p.points = folded(&p.points, |f| p.at(f), |v| v);
+    }
+    for p in [&mut s.bearing, &mut s.rotation].into_iter().flatten() {
+        p.points = folded(&p.points, |f| p.unwrapped_at(f), |v| v);
+    }
+}
+
+/// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
+/// its arrowheads swapped.
 fn reorient_strokes(n: &mut Node, o: Orient) {
     if o.is_identity() {
         return;
     }
+    let lens: Vec<f64> =
+        node_path(n).map(|(p, ..)| p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect()).unwrap_or_default();
     for it in n.appearance.items.iter_mut() {
         if let AppearanceItem::Stroke(s) = it {
-            reorient_stroke(s, o);
+            reorient_stroke(s, o, &lens);
+            if o.reversed && !o.closed {
+                std::mem::swap(&mut s.start_arrow, &mut s.end_arrow);
+                s.arrow_scale = (s.arrow_scale.1, s.arrow_scale.0);
+            }
+        }
+    }
+}
+
+/// Turn the strokes of path or compound path `n` for Reverse Path Direction, before its subpaths
+/// flagged in `reversed` are reversed with [`SubPath::reverse`] (a closed one then starts at its
+/// last anchor): each stroke's width profile (sides swapped), pen pressure, tilt, bearing,
+/// rotation and wheel then run the new way, so the stroke draws as it did. A compound path's subpaths are
+/// its members' subpaths in order. A stroke reads one profile along every subpath, so it turns
+/// only when all of them turn alike. Arrowheads stay at the path's start and end.
+pub fn reverse_stroke_records(n: &mut Node, reversed: &[bool]) {
+    let subpaths: Vec<&SubPath> = match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().collect(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths).collect(),
+        _ => return,
+    };
+    let mut turns = subpaths.into_iter().enumerate().map(|(i, sp)| {
+        let mut o = Orient::of(sp);
+        if reversed.get(i).copied().unwrap_or(false) {
+            if sp.closed {
+                o.start_at(sp, sp.anchors.len().saturating_sub(1));
+            }
+            o.reverse();
+        }
+        o
+    });
+    let Some(o) = turns.next() else { return };
+    if o.is_identity() || !turns.all(|t| t.same_turn(&o)) {
+        return;
+    }
+    let lens: Vec<f64> =
+        node_path(n).map(|(p, ..)| p.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect()).unwrap_or_default();
+    for it in n.appearance.items.iter_mut() {
+        if let AppearanceItem::Stroke(s) = it {
+            reorient_stroke(s, o, &lens);
         }
     }
 }
@@ -697,20 +1117,30 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
     best
 }
 
-/// Two paths prepared for interpolation: subpaths paired in order, with equal anchor counts, the
-/// same winding and matching start points.
+/// Two paths prepared for interpolation: subpaths paired in order, with equal anchor counts,
+/// closed ones with the same winding, and matching start points.
 #[derive(Clone, Debug)]
 pub struct PathPair {
     a: Vec<SubPath>,
     b: Vec<SubPath>,
     /// How each path's subpaths were turned, where all of them turned alike (else unturned).
     orient: (Orient, Orient),
+    /// How many subpaths each path has of its own, before the shorter one is padded.
+    counts: (usize, usize),
 }
 
 impl PathPair {
-    /// `starts`: the anchor of each path's first subpath its blend starts from (the Blend tool's
-    /// clicks); with neither, closed subpaths start where they twist least.
+    /// `starts`: the anchor of each path its blend starts from (the Blend tool's clicks), counted
+    /// through its subpaths in order. Subpaths with neither start, when closed, start where they
+    /// twist least. Between entirely open keys, a picked end sets its key's direction and the
+    /// other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
+        let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
+        Self::with_open_turns(a, b, starts, open_key_turns(a, b, la, lb))
+    }
+
+    fn with_open_turns(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>), open_turns: Option<(bool, bool)>) -> Self {
+        let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -724,29 +1154,90 @@ impl PathPair {
                 (None, Some(y)) => (degenerate(y, ca), y.clone()),
                 (None, None) => continue,
             };
+            // Classified before `grow`, whose splits of a zero-length segment can land a rounding
+            // error away from the point.
+            let points = (point_of(&sa), point_of(&sb));
             let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
-            let explicit = i == 0 && (starts.0.is_some() || starts.1.is_some());
-            if explicit {
-                if let Some(s) = starts.0 {
+            let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
+            let explicit = ka.is_some() || kb.is_some();
+            if let Some((ta, tb)) = open_turns {
+                if ta {
+                    oa.reverse();
+                    sa.reverse();
+                }
+                if tb {
+                    ob.reverse();
+                    sb.reverse();
+                }
+            } else {
+                if let Some(s) = ka {
                     oa.start_at(&sa, s);
                     start_at(&mut sa, s);
                 }
-                if let Some(s) = starts.1 {
+                if let Some(s) = kb {
                     ob.start_at(&sb, s);
                     start_at(&mut sb, s);
                 }
             }
-            let closed = sa.closed && sb.closed && sa.anchors.len() > 2 && sb.anchors.len() > 2;
-            if closed && (sa.area() * sb.area()) < 0.0 {
+            // A closed subpath paired with an open one: the open one becomes a closed path that runs
+            // along it and back, so every step keeps its closing segment and the closed one starts
+            // where the two match best. That path has no area, so the winding check is skipped. The
+            // open key's strokes run out and back with it. Unless the Blend tool clicked it, the open
+            // one first runs from its end nearer the closed one's start, so its direction does not
+            // change the steps. A key that is a single point is not folded: it takes the other key's
+            // segments below.
+            let folded = sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1 && points.0.is_none() && points.1.is_none();
+            if folded {
+                if !sa.closed {
+                    if ka.is_none() {
+                        face_start(&mut sa, &mut oa, &sb);
+                    }
+                    out_and_back(&mut sa);
+                    oa.fold = Some(0.0);
+                }
+                if !sb.closed {
+                    if kb.is_none() {
+                        face_start(&mut sb, &mut ob, &sa);
+                    }
+                    out_and_back(&mut sb);
+                    ob.fold = Some(0.0);
+                }
+            }
+            let closed = sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
+            if closed && !folded && (sa.area() * sb.area()) < 0.0 {
                 ob.reverse();
                 reverse_closed(&mut sb);
             }
             let m = sa.anchors.len().max(sb.anchors.len());
             grow(&mut sa, m);
             grow(&mut sb, m);
+            // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
+            // length at its end, so that pairing the anchors drops none of the other side's.
+            pad(&mut sa, m);
+            pad(&mut sb, m);
+            // A key that is a single point has no segments to keep open or closed, so it takes the
+            // other key's: every step of a closed path blended to a point keeps its closing segment.
+            // Its anchors and handles all go to the point, so a handle that drew nothing on the
+            // point does not bend the closing segment. When both keys are points, each
+            // goes to its own point, so no step grows a curve out of a handle that drew nothing.
+            match points {
+                (Some(p), Some(q)) => {
+                    collapse_to(&mut sa, p);
+                    collapse_to(&mut sb, q);
+                }
+                (Some(p), None) => {
+                    collapse_to(&mut sa, p);
+                    sa.closed = sb.closed;
+                }
+                (None, Some(p)) => {
+                    collapse_to(&mut sb, p);
+                    sb.closed = sa.closed;
+                }
+                (None, None) => {}
+            }
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
-                if r != 0 {
+                if r != 0 && (ob.closed || ob.fold.is_some()) {
                     ob.rotate(arc_fraction(&sb, r));
                 }
                 sb.anchors.rotate_left(r);
@@ -765,7 +1256,33 @@ impl PathPair {
             va.push(sa);
             vb.push(sb);
         }
-        Self { a: va, b: vb, orient }
+        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()) }
+    }
+
+    /// The order, as indices into [`Self::at`]'s subpaths, in which a step lists its subpaths so
+    /// that the arrowheads of the key whose stroke it copies (`a` while `tc` is before halfway,
+    /// else `b`) stay on the subpaths of that key they were drawn on; `None` for the order they
+    /// have. `heads`: whether that stroke has a start and an end arrowhead. A stroke draws its
+    /// start head on the first subpath and its end head on the last. A key whose open subpaths
+    /// were all reversed had its heads swapped ([`reorient_strokes`]), so its subpaths are listed
+    /// in reverse order. Subpaths added for the other key's extra ones go after the key's own,
+    /// or before its last one when there is an end head; with one subpath of its own and only an
+    /// end head, they go first.
+    fn step_order(&self, tc: f64, heads: (bool, bool)) -> Option<Vec<usize>> {
+        let (start, end) = heads;
+        let (o, own) = if tc < 0.5 { (self.orient.0, self.counts.0) } else { (self.orient.1, self.counts.1) };
+        let (n, own) = (self.len(), own.min(self.len()));
+        if !(start || end) || own == 0 {
+            return None;
+        }
+        let mut order: Vec<usize> = if o.reversed && !o.closed && o.fold.is_none() { (0..own).rev().collect() } else { (0..own).collect() };
+        match order.pop() {
+            Some(last) if end && own > 1 => order.extend((own..n).chain([last])),
+            Some(only) if end && !start => order.extend((own..n).chain([only])),
+            Some(last) => order.extend([last].into_iter().chain(own..n)),
+            None => {}
+        }
+        order.iter().copied().ne(0..n).then_some(order)
     }
 
     /// The path at `t` (0 = `a`, 1 = `b`).
@@ -808,6 +1325,60 @@ pub(crate) fn node_path(n: &Node) -> Option<(PathData, FillRule, Option<Vec<usiz
     }
 }
 
+/// The subpath of `p` holding its anchor `s` (counted through the subpaths in order), and the
+/// anchor's index in it.
+fn locate(p: &PathData, mut s: usize) -> Option<(usize, usize)> {
+    for (k, sp) in p.subpaths.iter().enumerate() {
+        if s < sp.anchors.len() {
+            return Some((k, s));
+        }
+        s -= sp.anchors.len();
+    }
+    None
+}
+
+/// The paths a key object's start anchor ([`BlendSpec::starts`]) is counted through, in order: a
+/// path, a compound path's members, and the paths and compound paths in a group or clipping group
+/// (its children in stacking order, depth first). Each comes with whether it shows (it and every
+/// group around it are visible). Other objects, blends among them, hold none.
+pub fn start_paths(n: &Node) -> Vec<(&PathData, bool)> {
+    fn walk<'a>(n: &'a Node, shown: bool, out: &mut Vec<(&'a PathData, bool)>) {
+        let shown = shown && n.visible;
+        match &n.kind {
+            NodeKind::Path { path, .. } => out.push((path, shown)),
+            NodeKind::Compound { children, .. } => out.extend(children.iter().filter_map(|c| c.path_data().map(|p| (p, shown && c.visible)))),
+            NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, shown, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    walk(n, true, &mut out);
+    out
+}
+
+/// How many anchors key object `n` has for a start to name (see [`start_paths`]).
+pub fn start_anchor_count(n: &Node) -> usize {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).map(|s| s.anchors.len()).sum()
+}
+
+/// Where key object `n`'s start anchor `s` is (see [`start_paths`]).
+pub fn start_point(n: &Node, s: usize) -> Option<Point> {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).flat_map(|sp| &sp.anchors).nth(s).map(|a| a.p)
+}
+
+/// The child of `children` that start `s` of their group falls in, and the start counted in it.
+fn child_start(children: &[Arc<Node>], s: Option<usize>) -> Option<(usize, usize)> {
+    let mut s = s?;
+    for (i, c) in children.iter().enumerate() {
+        let k = start_anchor_count(c);
+        if s < k {
+            return Some((i, s));
+        }
+        s -= k;
+    }
+    None
+}
+
 // =====================================================================================
 // Object interpolation
 // =====================================================================================
@@ -822,6 +1393,9 @@ enum Shape {
     /// Paths and compound paths; `members`: the subpath count of each member when both keys are
     /// compound paths.
     Path { pair: PathPair, rules: (FillRule, FillRule), members: Option<(Vec<usize>, Vec<usize>)> },
+    /// Two live rectangles: each step is a live rectangle whose size, transform and corner radii
+    /// lie between the keys', so their rounded corners stay circular arcs.
+    LiveRect(Box<(LiveRectParts, LiveRectParts)>),
     /// Text, symbols and images: their transforms interpolate.
     Placed,
     /// Anything else: a copy of the nearer key moved and scaled into the interpolated box.
@@ -834,6 +1408,43 @@ pub struct Lerp {
     a: Node,
     b: Node,
     shape: Shape,
+}
+
+/// A live rectangle's size, transform, corner kinds and corner radii in document units.
+#[derive(Clone, Debug)]
+struct LiveRectParts {
+    w: f64,
+    h: f64,
+    radii: [f64; 4],
+    kinds: [CornerKind; 4],
+    xf: Affine,
+}
+
+/// The parts of `s` when it is a live rectangle, with its radii as the lengths it draws.
+fn live_rect(s: &LiveShape) -> Option<LiveRectParts> {
+    let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = s else { return None };
+    let base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+    let resolved = crate::corners::resolve_stored_radii(&base, radii, *radii_relative);
+    let corners = craft_geom::corners::path_corners(&base);
+    let mut drawn = [0.0; 4];
+    for (c, r) in corners.iter().zip(craft_geom::corners::fitted_radii(&corners, &resolved)) {
+        if let Some(d) = drawn.get_mut(c.index) {
+            *d = r;
+        }
+    }
+    Some(LiveRectParts { w: *w, h: *h, radii: drawn, kinds: *kinds, xf: *xf })
+}
+
+/// The parts of `a` and `b` when steps between them can be live rectangles: both are live
+/// rectangles with the same corner kinds, turned and reflected alike, and with no scale or shear
+/// left in their transforms, so each step only moves and resizes and its corners stay circular.
+fn live_rect_pair(a: &LiveShape, b: &LiveShape) -> Option<(LiveRectParts, LiveRectParts)> {
+    let (x, y) = (live_rect(a)?, live_rect(b)?);
+    let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
+    // A rotation or a reflection: unit columns at right angles.
+    let rigid =
+        |c: [f64; 6]| (c[0].hypot(c[1]) - 1.0).abs() < 1e-9 && (c[2].hypot(c[3]) - 1.0).abs() < 1e-9 && (c[0] * c[2] + c[1] * c[3]).abs() < 1e-9;
+    (x.kinds == y.kinds && rigid(p) && rigid(q) && p[..4].iter().zip(&q[..4]).all(|(a, b)| (a - b).abs() < 1e-9)).then_some((x, y))
 }
 
 /// `n` shrunk to a point at `c`: the counterpart of an object only one of two groups has.
@@ -858,11 +1469,14 @@ impl Lerp {
             {
                 let (oa, ob) = (center_of(a), center_of(b));
                 let n = ca.len().max(cb.len());
+                // A start goes to the child holding it, counted in that child.
+                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
+                let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (None, None))),
-                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (None, None))),
-                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (None, None))),
+                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (at(sa, i), at(sb, i)))),
+                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, i), at(sa, i)))),
+                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, i), at(sb, i)))),
                         (None, None) => None,
                     })
                     .collect();
@@ -873,9 +1487,47 @@ impl Lerp {
             | (NodeKind::SymbolInstance { .. }, NodeKind::SymbolInstance { .. })
             | (NodeKind::Image(_), NodeKind::Image(_))
             | (NodeKind::PlacedDocument(_), NodeKind::PlacedDocument(_)) => Shape::Placed,
+            // A clicked start point asks for anchors to be paired; the path route does that.
+            (NodeKind::Path { live: Some(la), .. }, NodeKind::Path { live: Some(lb), .. })
+                if let Some(parts) = live_rect_pair(la, lb).filter(|_| starts == (None, None)) =>
+            {
+                Shape::LiveRect(Box::new(parts))
+            }
             _ => match (node_path(a), node_path(b)) {
                 (Some((pa, ra, ma)), Some((pb, rb, mb))) => {
-                    Shape::Path { pair: PathPair::new(&pa, &pb, starts), rules: (ra, rb), members: ma.zip(mb) }
+                    let total = pa.subpaths.len().max(pb.subpaths.len());
+                    let compatible = |node: &Node, own: usize| {
+                        let heads = node
+                            .appearance
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                AppearanceItem::Stroke(stroke) => Some(stroke),
+                                _ => None,
+                            })
+                            .fold((false, false), |(start, end), stroke| (start || stroke.start_arrow.is_some(), end || stroke.end_arrow.is_some()));
+                        if !heads.0 || !heads.1 || own >= total {
+                            return true;
+                        }
+                        let grouped_together = ma.is_some()
+                            && mb.is_some()
+                            && [ma.as_ref(), mb.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|counts| counts.len() > 1 && counts.iter().sum::<usize>() == total && !counts.contains(&0) && counts[0] >= own);
+                        own > 1 && !grouped_together
+                    };
+                    let (la, lb) = (starts.0.and_then(|s| locate(&pa, s)), starts.1.and_then(|s| locate(&pb, s)));
+                    let open_turns = open_key_turns(&pa, &pb, la, lb).map(|(ta, tb)| {
+                        // Only an automatically reversed key needs these guards. An explicit
+                        // endpoint pick sets its own key's direction, never the other's safety.
+                        let allow = |turn: bool, node: &Node, path: &PathData, pick| {
+                            turn && (picked_open_end(path, pick).is_some()
+                                || (compatible(node, path.subpaths.len()) && exact_dashes_allow_turn(node, path)))
+                        };
+                        (allow(ta, a, &pa, la), allow(tb, b, &pb, lb))
+                    });
+                    Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, open_turns), rules: (ra, rb), members: ma.zip(mb) }
                 }
                 _ => Shape::Other,
             },
@@ -922,11 +1574,22 @@ impl Lerp {
                 n
             }
             Shape::Path { pair, rules, members } => {
-                let path = pair.at(t);
+                let mut path = pair.at(t);
+                // The step's strokes, arrowheads included, are copied from this key's.
+                let strokes = if tc < 0.5 { a } else { b }.appearance.items.iter().filter_map(|it| match it {
+                    AppearanceItem::Stroke(s) => Some(s),
+                    _ => None,
+                });
+                let heads = strokes.fold((false, false), |(s, e), st| (s || st.start_arrow.is_some(), e || st.end_arrow.is_some()));
+                let order = pair.step_order(tc, heads);
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
+                // A step of one subpath is a plain path, even between compound paths of one member.
                 match members {
-                    Some((ma, mb)) => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len()),
-                    None => {
+                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), order.as_deref(), heads),
+                    _ => {
+                        if let Some(order) = &order {
+                            path.subpaths = reordered(std::mem::take(&mut path.subpaths), order);
+                        }
                         let mut n = Node::path(NodeId(0), path, Appearance::default());
                         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                             *r = rule;
@@ -934,6 +1597,28 @@ impl Lerp {
                         n
                     }
                 }
+            }
+            Shape::LiveRect(parts) => {
+                let (x, y) = &**parts;
+                let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
+                let live = LiveShape::Rectangle {
+                    w: lerp_f64(x.w, y.w, t),
+                    h: lerp_f64(x.h, y.h, t),
+                    radii: std::array::from_fn(|i| lerp_f64(x.radii[i], y.radii[i], t)),
+                    kinds: x.kinds,
+                    radii_relative: false,
+                    xf: Affine::new([p[0], p[1], p[2], p[3], lerp_f64(p[4], q[4], t), lerp_f64(p[5], q[5], t)]),
+                };
+                let rule = match &base.kind {
+                    NodeKind::Path { rule, .. } => *rule,
+                    _ => FillRule::default(),
+                };
+                let mut n = Node::path(NodeId(0), live.to_path(), Appearance::default());
+                if let NodeKind::Path { rule: r, live: l, .. } = &mut n.kind {
+                    *r = rule;
+                    *l = Some(Box::new(live));
+                }
+                n
             }
             Shape::Placed => {
                 let mut n = base.clone();
@@ -945,6 +1630,23 @@ impl Lerp {
                     (NodeKind::Image(o), NodeKind::Image(x), NodeKind::Image(y)) => o.xf = lerp_affine(x.xf, y.xf, t),
                     (NodeKind::PlacedDocument(o), NodeKind::PlacedDocument(x), NodeKind::PlacedDocument(y)) => o.xf = lerp_affine(x.xf, y.xf, t),
                     _ => {}
+                }
+                // Between distorted images, each step's corners lie between the keys' corners. A
+                // step whose corners would fold keeps the nearer key's.
+                if (a.is_distorted_image() || b.is_distorted_image())
+                    && let (Some(qa), Some(qb)) = (a.image_corners(), b.image_corners())
+                {
+                    let near = if t < 0.5 { qa } else { qb };
+                    if n.set_image_corners([0, 1, 2, 3].map(|i| qa[i].lerp(qb[i], t))).is_err() && n.set_image_corners(near).is_err() {
+                        // Corners from a transform that collapses the image fail the check too: the
+                        // step is then placed as the nearer key is.
+                        if let (NodeKind::Image(o), NodeKind::Image(k)) = (&mut n.kind, &base.kind) {
+                            o.xf = k.xf;
+                        }
+                        if n.extras().image_quad != base.extras().image_quad {
+                            n.extras_mut().image_quad = base.extras().image_quad.clone();
+                        }
+                    }
                 }
                 n.extras_mut().mask = None;
                 n
@@ -993,13 +1695,61 @@ fn zero_ids(n: &mut Node) {
     }
 }
 
+/// `subs` listed in `order` (indices into `subs`; an index out of range or repeated is skipped).
+fn reordered(subs: Vec<SubPath>, order: &[usize]) -> Vec<SubPath> {
+    let mut slots: Vec<Option<SubPath>> = subs.into_iter().map(Some).collect();
+    order.iter().filter_map(|&i| slots.get_mut(i).and_then(Option::take)).collect()
+}
+
 /// A compound path of `path`'s subpaths, split into members as `counts` says (one member per
-/// subpath when the counts don't add up to `total`).
-fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize) -> Node {
-    let mut subs = path.subpaths.into_iter();
+/// subpath when the counts don't add up to `total`). With an `order` ([`PathPair::step_order`],
+/// for a stroke with the start and end arrowheads `heads`), each member keeps its own subpaths,
+/// listed in that order, and the members are listed by the first of their subpaths in it, except
+/// that the member holding the first subpath of `order` goes first when there is a start head
+/// and the one holding its last goes last when there is an end head.
+fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: Option<&[usize]>, heads: (bool, bool)) -> Node {
     let counts: Vec<usize> = if counts.iter().sum::<usize>() == total && !counts.contains(&0) { counts.to_vec() } else { vec![1; total] };
-    let children =
-        counts.iter().map(|&c| Arc::new(Node::path(NodeId(0), PathData::new(subs.by_ref().take(c).collect()), Appearance::default()))).collect();
+    let mut subs = path.subpaths.into_iter();
+    let mut members: Vec<Vec<SubPath>> = counts.iter().map(|&c| subs.by_ref().take(c).collect()).collect();
+    if let Some(order) = order {
+        // Where each subpath comes in `order`, by its index in `path`.
+        let mut rank = vec![usize::MAX; total];
+        for (r, &i) in order.iter().enumerate() {
+            if let Some(slot) = rank.get_mut(i) {
+                *slot = r;
+            }
+        }
+        let mut index = 0;
+        let mut ranked: Vec<((u8, usize), Vec<SubPath>)> = members
+            .into_iter()
+            .map(|member| {
+                let mut own: Vec<(usize, SubPath)> = member
+                    .into_iter()
+                    .map(|sp| {
+                        let r = rank.get(index).copied().unwrap_or(usize::MAX);
+                        index += 1;
+                        (r, sp)
+                    })
+                    .collect();
+                own.sort_by_key(|s| s.0);
+                let (first, last) = (own.first().map_or(usize::MAX, |s| s.0), own.last().map_or(usize::MAX, |s| s.0));
+                // The member holding the subpath that carries the start head goes first, then
+                // the one holding the end head's goes last; the start head wins when one member
+                // holds both.
+                let place = if heads.0 && first == 0 {
+                    0
+                } else if heads.1 && last + 1 == order.len() {
+                    2
+                } else {
+                    1
+                };
+                ((place, first), own.into_iter().map(|s| s.1).collect())
+            })
+            .collect();
+        ranked.sort_by_key(|m| m.0);
+        members = ranked.into_iter().map(|m| m.1).collect();
+    }
+    let children = members.into_iter().map(|own| Arc::new(Node::path(NodeId(0), PathData::new(own), Appearance::default()))).collect();
     Node::new(NodeId(0), NodeKind::Compound { children, rule })
 }
 
@@ -1205,6 +1955,21 @@ pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> 
 // Spine
 // =====================================================================================
 
+#[cfg(any(test, feature = "spine-count"))]
+thread_local! {
+    /// How many times [`Spine::new`] has run on this thread, for tests that count how often a path
+    /// is flattened.
+    pub(crate) static SPINES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`Spine::new`] has run on this thread, for other crates' tests that count how
+/// often a path is flattened (the `spine-count` feature, dev-dependencies only).
+#[cfg(any(test, feature = "spine-count"))]
+#[doc(hidden)]
+pub fn spines_built() -> usize {
+    SPINES_BUILT.with(|n| n.get())
+}
+
 /// A spine (the first subpath of a path) flattened to a polyline, with cumulative lengths and the
 /// arc length at each of its anchors.
 pub struct Spine {
@@ -1223,6 +1988,8 @@ impl Spine {
     /// arc lengths, and the arc length at each anchor. `None` when `path` has no subpath, or when
     /// the first one flattens to fewer than two points (so it has no length to walk).
     pub fn new(path: &PathData) -> Option<Self> {
+        #[cfg(any(test, feature = "spine-count"))]
+        SPINES_BUILT.with(|n| n.set(n.get() + 1));
         let sp = path.subpaths.first()?;
         let mut pts: Vec<Point> = Vec::new();
         let mut cum: Vec<f64> = Vec::new();
@@ -1237,8 +2004,8 @@ impl Spine {
             } else {
                 bp.curve_to(c.p1, c.p2, c.p3);
             }
-            vectorcraft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
-                if let vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) = el
+            craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+                if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
                     && p.x.is_finite()
                     && p.y.is_finite()
                     && pts.last().is_none_or(|q| q.distance(p) > 1e-9)
@@ -1326,25 +2093,37 @@ impl Spine {
         let s = if s.is_finite() { s.clamp(0.0, self.length()) } else { 0.0 };
         let sp = &self.subpath;
         let n = sp.segment_count();
-        let mut start = 0.0;
-        for i in 0..n {
-            let c = sp.segment(i);
-            let end = self.anchor_length(i + 1).unwrap_or(self.length());
-            if s <= end || i + 1 == n {
-                let local_s = (s - start).max(0.0) / (end - start).max(1e-12) * c.arclen(1e-9);
-                let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
-                let e = c.eval(t);
-                let tv = c.deriv().eval(t).to_vec2();
-                // Where a handle sits on its anchor the derivative vanishes there: take the
-                // direction between points a little before and after instead.
-                let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
-                return (Point::new(e.x, e.y), tv.y.atan2(tv.x));
-            }
-            start = end;
+        if n == 0 {
+            return (self.pts.first().copied().unwrap_or_default(), 0.0);
         }
-        // Only a spine without segments gets here: the loop returns at the last one.
-        (self.pts.first().copied().unwrap_or_default(), 0.0)
+        let i = segment_at(&self.anchors, n, s, || {});
+        let c = sp.segment(i);
+        let start = if i == 0 { 0.0 } else { self.anchor_length(i).unwrap_or(0.0) };
+        let end = self.anchor_length(i + 1).unwrap_or(self.length());
+        let local_s = (s - start).max(0.0) / (end - start).max(1e-12) * c.arclen(1e-9);
+        let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
+        let e = c.eval(t);
+        let tv = c.deriv().eval(t).to_vec2();
+        // Where a handle sits on its anchor the derivative vanishes there: take the
+        // direction between points a little before and after instead.
+        let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
+        (Point::new(e.x, e.y), tv.y.atan2(tv.x))
     }
+}
+
+/// The segment of a spine with `n` segments (`n > 0`) that holds arc length `s`: the first one whose
+/// end is at or past `s`, or the last one when none is. `anchors` holds the arc length at each
+/// anchor, so segment `i` ends at `anchors[i + 1]`, and the last segment of a closed spine, which has
+/// no entry for its end, ends at the spine's length. The lengths never decrease (each is a sum of
+/// distances that are not negative, at most `+inf` and never NaN), so a binary search finds the
+/// segment in about `log2(n)` comparisons. `probe` is called once for each comparison.
+fn segment_at(anchors: &[f64], n: usize, s: f64, mut probe: impl FnMut()) -> usize {
+    let ends = anchors.get(1..n.min(anchors.len())).unwrap_or_default();
+    ends.partition_point(|&end| {
+        probe();
+        end < s
+    })
+    .min(n.saturating_sub(1))
 }
 
 /// The anchor of the first subpath each key sits on, when they are all valid for `n` anchors.
@@ -1367,6 +2146,14 @@ pub fn blend_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Op
         return None;
     }
     layout_spine(keys, spec)
+}
+
+/// The line the steps of a blend of `keys` are placed along: [`blend_spine`]'s path for a blend
+/// with a spine, and the straight lines between the key centers, in key order, for a blend made
+/// without one ([`BlendSpec::no_spine`]). For a blend without a spine the line places the steps
+/// only; it is not a spine and is not drawn as one. `None` with fewer than two keys.
+pub fn blend_layout_line(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<PathData> {
+    layout_spine(keys, spec).map(|(path, _)| path)
 }
 
 /// The spine `spec` stores, unless the blend was made without one.
@@ -1435,7 +2222,7 @@ pub fn pin_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Vec<
 }
 
 /// Do `keys` sit where a spine from Replace Spine spreads them: evenly along `spine` by arc length
-/// (within a hundredth of a point, as [`anchor_at_length`] matches anchors)?
+/// (within a hundredth of a point, as [`SpreadLengths::anchor_at_length`] matches anchors)?
 fn keys_spread_along(keys: &[Arc<Node>], spine: &Spine) -> bool {
     let k = keys.len();
     keys.iter().enumerate().all(|(i, key)| {
@@ -1460,40 +2247,204 @@ fn open_at_start(sp: &mut SubPath, ka: &mut [usize]) {
 }
 
 /// The anchors of `path`'s first subpath that `k` keys spread evenly along it by arc length sit
-/// on, splitting segments where none is.
+/// on, splitting segments where none is. `None`, leaving `path` as it was, when the subpath has no
+/// length to spread along, when its length is not finite (a path so large its length overflows),
+/// or when an arc length it would split at is not finite.
 fn spread_anchors(path: &mut PathData, k: usize) -> Option<Vec<usize>> {
-    let total = Spine::new(path)?.length();
-    let closed = path.subpaths.first().is_some_and(|s| s.closed);
+    spread_anchors_with(path, k, |_| {})
+}
+
+/// [`spread_anchors`], calling `work` for each step of work it does.
+fn spread_anchors_with(path: &mut PathData, k: usize, mut work: impl FnMut(SpreadWork)) -> Option<Vec<usize>> {
+    let sp = path.subpaths.first_mut()?;
+    let lengths = SpreadLengths::new(sp, &mut work);
+    let total = lengths.total().filter(|t| t.is_finite())?;
+    let targets = (1..k.saturating_sub(1)).map(|i| total * i as f64 / (k - 1) as f64);
     let mut out = vec![0usize];
-    for i in 1..k.saturating_sub(1) {
-        let s = total * i as f64 / (k - 1) as f64;
-        out.push(anchor_at_length(path, s)?);
-    }
-    let last = path.subpaths.first().map_or(0, |sp| if closed { 0 } else { sp.anchors.len().saturating_sub(1) });
-    out.push(last);
+    out.extend(anchors_at_lengths(sp, lengths, targets, &mut work)?);
+    out.push(if sp.closed { 0 } else { sp.anchors.len().saturating_sub(1) });
     Some(out)
 }
 
-/// The anchor of the first subpath at arc length `s`: an existing one within a hundredth of a
-/// point, else a new one splitting the segment there.
-fn anchor_at_length(path: &mut PathData, s: f64) -> Option<usize> {
-    let spine = Spine::new(path)?;
-    let sp = path.subpaths.first_mut()?;
-    let n = sp.segment_count();
-    let seg = (0..n).rev().find(|i| spine.anchor_length(*i).is_some_and(|l| l <= s)).unwrap_or(0);
-    let from = spine.anchor_length(seg).unwrap_or(0.0);
-    let to = spine.anchor_length(seg + 1).unwrap_or(spine.length());
-    if s - from < 0.01 {
-        return Some(seg);
+/// The anchors of `sp` at each arc length in `targets`, in order, splitting segments where none is
+/// (see [`SpreadLengths::anchor_at_length`]); `lengths` measures `sp`. The splits are made on a copy
+/// of `sp`, which replaces it only when every target has its anchor: `None` leaves `sp` as it was.
+fn anchors_at_lengths(
+    sp: &mut SubPath,
+    mut lengths: SpreadLengths,
+    targets: impl IntoIterator<Item = f64>,
+    work: &mut impl FnMut(SpreadWork),
+) -> Option<Vec<usize>> {
+    let mut split = sp.clone();
+    let mut out = Vec::new();
+    for s in targets {
+        out.push(lengths.anchor_at_length(&mut split, s, work)?);
     }
-    if to - s < 0.01 {
-        return Some((seg + 1) % sp.anchors.len().max(1));
+    *sp = split;
+    Some(out)
+}
+
+/// A step of the work [`spread_anchors_with`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpreadWork {
+    /// Flattening every segment of the subpath.
+    WholePath,
+    /// Flattening one segment after a split.
+    Segment,
+    /// Adding one segment's flattened points to the arc lengths.
+    Measure,
+    /// Comparing an anchor's arc length with the one looked for.
+    Compare,
+}
+
+/// Where the measurement of a subpath's flattened points stands at the start of a segment: the last
+/// point kept, the arc length there (0 before any point), and how many points were kept.
+#[derive(Clone, Copy)]
+struct Measured {
+    last: Option<Point>,
+    len: f64,
+    kept: usize,
+}
+
+impl Measured {
+    const START: Self = Self { last: None, len: 0.0, kept: 0 };
+
+    /// The measurement after `pts`, keeping each point more than 1e-9 from the last one kept, as
+    /// [`Spine::new`] does.
+    fn then(mut self, pts: &[Point]) -> Self {
+        for &p in pts {
+            if self.last.is_none_or(|q| q.distance(p) > 1e-9) {
+                self.len = match self.last {
+                    Some(q) => self.len + q.distance(p),
+                    None => 0.0,
+                };
+                self.last = Some(p);
+                self.kept += 1;
+            }
+        }
+        self
     }
-    let c = sp.segment(seg);
-    // The flattened length and the curve's own differ slightly: scale into the curve's.
-    let arc = c.arclen(1e-4).max(1e-12);
-    let t = c.inv_arclen((s - from) / (to - from).max(1e-12) * arc, 1e-4).clamp(1e-4, 1.0 - 1e-4);
-    Some(sp.insert_anchor(seg, t))
+}
+
+/// The arc lengths of a subpath's anchors, as [`Spine::new`] measures them, kept up to date while
+/// [`spread_anchors`] splits its segments. Each segment is flattened once, and again only when it
+/// is split. A split leaves the arc lengths of the anchors before it as they are; those after it
+/// are measured again, in order from the split, only as far as the next arc length looked for, so
+/// the sums are the same as [`Spine::new`]'s on the split subpath.
+struct SpreadLengths {
+    /// The finite points the segments flatten to, each segment's in one run.
+    pts: Vec<Point>,
+    /// Where each segment's run is in `pts`. A split segment's halves get runs at the end, and its
+    /// old run is not used again.
+    flat: Vec<std::ops::Range<usize>>,
+    /// The measurement at the start of each segment, up to the first one not measured since the
+    /// last split; after the last segment too once every segment is measured.
+    marks: Vec<Measured>,
+}
+
+impl SpreadLengths {
+    /// Flatten and measure every segment of `sp`.
+    fn new(sp: &SubPath, work: &mut impl FnMut(SpreadWork)) -> Self {
+        work(SpreadWork::WholePath);
+        let n = sp.segment_count();
+        let mut lengths = Self { pts: Vec::new(), flat: Vec::with_capacity(n), marks: Vec::with_capacity(n + 1) };
+        for i in 0..n {
+            let run = lengths.flatten(sp, i);
+            lengths.flat.push(run);
+        }
+        lengths.marks.push(Measured::START);
+        lengths.measure_to(f64::INFINITY, work);
+        lengths
+    }
+
+    /// Flatten segment `i` of `sp` as [`Spine::new`] does, adding its finite points to `pts`, and
+    /// return where they are.
+    fn flatten(&mut self, sp: &SubPath, i: usize) -> std::ops::Range<usize> {
+        let start = self.pts.len();
+        let c = sp.segment(i);
+        let mut bp = BezPath::new();
+        bp.move_to(c.p0);
+        if sp.segment_is_line(i) {
+            bp.line_to(c.p3);
+        } else {
+            bp.curve_to(c.p1, c.p2, c.p3);
+        }
+        craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+            if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
+                && p.x.is_finite()
+                && p.y.is_finite()
+            {
+                self.pts.push(p);
+            }
+        });
+        start..self.pts.len()
+    }
+
+    /// The subpath's flattened length, `None` when it flattens to fewer than two points.
+    fn total(&self) -> Option<f64> {
+        self.marks.last().filter(|m| self.marks.len() > self.flat.len() && m.kept >= 2).map(|m| m.len)
+    }
+
+    /// Measure the segments that are not measured, from the first, until one starts past `s` (with
+    /// two points kept before it) or every one is measured.
+    fn measure_to(&mut self, s: f64, work: &mut impl FnMut(SpreadWork)) {
+        while let Some(run) = self.flat.get(self.marks.len() - 1) {
+            let Some(&m) = self.marks.last() else { return };
+            if self.marks.len() >= 2 && m.kept >= 2 && m.len > s {
+                return;
+            }
+            work(SpreadWork::Measure);
+            self.marks.push(m.then(self.pts.get(run.clone()).unwrap_or_default()));
+        }
+    }
+
+    /// The anchor of `sp` at arc length `s`: an existing one within a hundredth of a point, else a
+    /// new one splitting the segment there. The segment is the last one starting at or before `s`
+    /// (the first one when none does), found by a binary search. `None`, leaving `sp` as it was,
+    /// when `s` or the arc length at the end of the segment is not finite, or when `sp` flattens
+    /// to fewer than two points.
+    fn anchor_at_length(&mut self, sp: &mut SubPath, s: f64, work: &mut impl FnMut(SpreadWork)) -> Option<usize> {
+        if !s.is_finite() {
+            return None;
+        }
+        self.measure_to(s, work);
+        let n = self.flat.len();
+        if self.marks.last().is_none_or(|m| m.kept < 2) {
+            return None;
+        }
+        let starts = &self.marks[..self.marks.len().min(n)];
+        let seg = starts
+            .partition_point(|m| {
+                work(SpreadWork::Compare);
+                m.len <= s
+            })
+            .saturating_sub(1);
+        let from = self.marks.get(seg)?.len;
+        let to = self.marks.get(seg + 1)?.len;
+        if s - from < 0.01 {
+            return Some(seg);
+        }
+        if to - s < 0.01 {
+            return Some((seg + 1) % sp.anchors.len().max(1));
+        }
+        if !from.is_finite() || !to.is_finite() {
+            return None;
+        }
+        let c = sp.segment(seg);
+        // The flattened length and the curve's own differ slightly: scale into the curve's.
+        let arc = c.arclen(1e-4).max(1e-12);
+        let t = c.inv_arclen((s - from) / (to - from).max(1e-12) * arc, 1e-4).clamp(1e-4, 1.0 - 1e-4);
+        if !t.is_finite() {
+            return None;
+        }
+        let at = sp.insert_anchor(seg, t);
+        work(SpreadWork::Segment);
+        work(SpreadWork::Segment);
+        let halves = [self.flatten(sp, seg), self.flatten(sp, seg + 1)];
+        self.flat.splice(seg..=seg, halves);
+        self.marks.truncate(seg + 1);
+        Some(at)
+    }
 }
 
 /// Where a blend's keys and steps go along its spine (see [`blend_spine`]).
@@ -1764,6 +2715,77 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
     StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref()).0
 }
 
+/// Most steps the blends in `n` and its subtree make in all when drawn: a step that copies a
+/// blend counts that blend's steps again, and each instance of a repeat counts its source's
+/// steps again. Objects that are not blend steps count 0.
+pub fn blend_steps_made(n: &Node) -> usize {
+    StepCount::default().node(n, false)
+}
+
+/// Does each pair of `keys` blended with `spec` ask for the same number of steps
+/// ([`blend_step_count`]) when each coordinate it counts from moves by up to `length` points and,
+/// for Smooth Color, the difference between keys of different colors by up to `color` (0 to 1)?
+/// False when a count sits that close to where it changes, and for Smooth Color by distance when
+/// the keys are at most `4 × length` wide or high. Specified Steps always asks for the same number.
+pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, color: f64) -> bool {
+    let rail = Rail::new(keys, spec);
+    keys.windows(2).enumerate().all(|(i, w)| {
+        let [a, b] = w else { return true };
+        match spec.spacing {
+            BlendSpacing::Steps(_) => true,
+            // The count is `len / d` rounded, which grows with `len`.
+            BlendSpacing::Distance(d) => {
+                let len = rail.as_ref().map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i));
+                let count = |len: f64| blend_step_count(a, b, BlendSpacing::Distance(d), len);
+                count(len - length) == count(len + length)
+            }
+            BlendSpacing::SmoothColor => smooth_color_settled(a, b, length, color),
+        }
+    })
+}
+
+/// [`blend_steps_settled`] for one pair of Smooth Color keys. Each count [`blend_step_count`]
+/// takes grows with what it counts from (the color difference, the keys' reach, the distance
+/// between their edges in key sizes), so the pair is settled when the least and the most of
+/// these ask for the same count.
+fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
+    let bounds = a.visual_bounds().zip(b.visual_bounds());
+    let by_level = |d: f64| level_steps(d.max(0.0)) as usize;
+    match (color_distance(a, b), bounds) {
+        // Colors that differ, but by too little to count, or by little more: moving them may cross
+        // where they stop counting as the same. (The same colors stay the same.)
+        (Some(d), _) if d > 0.0 && d * 255.0 <= 1e-3 + color * 255.0 => false,
+        (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => {
+            let (ca, cb) = (ba.center(), bb.center());
+            let reach =
+                [(ca.x - cb.x).abs(), (ca.y - cb.y).abs(), ba.width(), ba.height(), bb.width(), bb.height()].into_iter().fold(0.0f64, f64::max);
+            // The centers and sizes move by up to twice `length`.
+            let by_density = |r: f64| (8.0 * r.max(0.0) + 0.5).floor().clamp(1.0, 254.0) as usize;
+            let least = by_level(d - color).min(by_density(reach - 2.0 * length));
+            let most = by_level(d + color).min(by_density(reach + 2.0 * length));
+            reach.is_finite() && least == most
+        }
+        (Some(d), None) if d * 255.0 > 1e-3 => by_level(d - color) == by_level(d + color),
+        (_, Some((ba, bb))) => {
+            let (w, h) = ((ba.width() + bb.width()) / 2.0, (ba.height() + bb.height()) / 2.0);
+            if w <= 4.0 * length || h <= 4.0 * length {
+                return false;
+            }
+            let dx = (ba.x0 - bb.x0).abs().max((ba.x1 - bb.x1).abs());
+            let dy = (ba.y0 - bb.y0).abs().max((ba.y1 - bb.y1).abs());
+            // Each edge moves by up to `length`: the distances between them by up to twice that,
+            // and the mean sizes too.
+            let q = |dx: f64, dy: f64, w: f64, h: f64| (dx.max(0.0) / w).max(dy.max(0.0) / h);
+            let count = |q: f64| ((q + 0.5).floor() - 1.0).clamp(1.0, 1000.0) as usize;
+            let m = 2.0 * length;
+            let least = q(dx - m, dy - m, w + m, h + m);
+            let most = q(dx + m, dy + m, w - m, h - m);
+            least.is_finite() && most.is_finite() && count(least) == count(most)
+        }
+        (_, None) => true,
+    }
+}
+
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
@@ -1803,7 +2825,7 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 mod tests {
     use super::*;
     use crate::appearance::Arrowhead;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     #[test]
     fn clicked_start_points_pair_up() {
@@ -1816,14 +2838,805 @@ mod tests {
         // Starting `b` at its anchor 2 (its first corner again) pairs like corners.
         let r = PathPair::new(&a, &b, (Some(0), Some(2))).at(0.5).bounds().unwrap();
         assert!((r.width() - 10.0).abs() < 1e-6 && (r.height() - 10.0).abs() < 1e-6, "{r:?}");
-        // An open path clicked at its end runs the other way.
+        // Force the opposite pairing by picking the first key's start and the second key's end.
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
-        let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
+        let m = PathPair::new(&line(0.0), &line(100.0), (Some(0), Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
     }
 
+    /// Two wavy open lines that cross, the second drawn the other way (right to left), with
+    /// different anchor counts, as two Pencil strokes are.
+    fn crossing_waves() -> (PathData, PathData) {
+        let wave = |n: usize, sign: f64| -> Vec<Point> {
+            (0..=n)
+                .map(|i| {
+                    let x = 200.0 * i as f64 / n as f64;
+                    Point::new(x, 50.0 + sign * 30.0 * (x / 200.0 * std::f64::consts::TAU).sin())
+                })
+                .collect()
+        };
+        let a = wave(17, 1.0);
+        let mut b = wave(9, -1.0);
+        b.reverse();
+        (PathData::single(SubPath::polyline(&a, false)), PathData::single(SubPath::polyline(&b, false)))
+    }
+
+    #[test]
+    fn open_paths_drawn_opposite_ways_blend_end_to_end() {
+        let (a, b) = crossing_waves();
+        // Without clicks, each end blends to the nearer end of the other line: the step halfway
+        // spans the lines' width instead of folding up in the middle.
+        let mid = PathPair::new(&a, &b, (None, None)).at(0.5);
+        let r = mid.bounds().unwrap();
+        assert!(r.width() > 199.0, "{r:?}");
+        let first = mid.subpaths[0].anchors[0].p;
+        assert!(first.distance(Point::new(0.0, 50.0)) < 1e-6, "{first:?}");
+        // A click on an anchor in the middle of an open line leaves its direction to the blend.
+        let mid = PathPair::new(&a, &b, (Some(8), Some(4))).at(0.5);
+        assert!(mid.bounds().unwrap().width() > 199.0);
+        // Clicks on an end of each line still pair those ends, even when that twists: A's left
+        // end with B's right end.
+        let twisted = PathPair::new(&a, &b, (Some(0), Some(0))).at(0.5);
+        assert!(twisted.bounds().unwrap().width() < 50.0, "the clicked ends pair up");
+        // Clicking an end of only one line turns the other to match it.
+        let mid = PathPair::new(&a, &b, (Some(a.subpaths[0].anchors.len() - 1), None)).at(0.5);
+        let first = mid.subpaths[0].anchors[0].p;
+        assert!(first.distance(Point::new(200.0, 50.0)) < 1e-6, "{first:?}");
+        assert!(mid.bounds().unwrap().width() > 199.0);
+    }
+
+    #[test]
+    fn open_paths_along_one_line_drawn_opposite_ways_blend_end_to_end() {
+        // The ends are as far apart paired either way (110 + 90 = 100 + 100), yet B runs back.
+        let a = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false));
+        let b = PathData::single(SubPath::polyline(&[Point::new(110.0, 0.0), Point::new(100.0, 0.0)], false));
+        let mid = PathPair::new(&a, &b, (None, None)).at(0.5);
+        let r = mid.bounds().unwrap();
+        assert!((r.width() - 10.0).abs() < 1e-9, "the step halfway keeps its length: {r:?}");
+        assert_eq!(mid.subpaths[0].anchors[0].p, Point::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn automatic_turning_preserves_exact_dashes_on_unequal_contours() {
+        let keyed = |x: f64, reversed: bool, lengths: [f64; 2], fitted: bool| {
+            let subpaths = lengths
+                .into_iter()
+                .enumerate()
+                .map(|(i, length)| {
+                    let mut points = [Point::new(x, i as f64 * 20.0), Point::new(x + length, i as f64 * 20.0)];
+                    if reversed {
+                        points.reverse();
+                    }
+                    SubPath::polyline(&points, false)
+                })
+                .collect();
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![2.0, 3.0], offset: 0.0, align_corners: fitted });
+            Node::path(NodeId(1), PathData::new(subpaths), appearance)
+        };
+        let covers = |node: &Node, contour: usize, x: f64| {
+            let path = node.path_data().unwrap();
+            let dash = node.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let distance = (x - path.subpaths[contour].anchors[0].p.x).abs();
+            (distance + dash.offset).rem_euclid(dash.pattern.iter().sum()) < dash.pattern[0]
+        };
+        let a = keyed(0.0, false, [10.0, 12.0], false);
+        let b = keyed(100.0, true, [10.0, 12.0], false);
+        let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+        assert!(!covers(&end, 0, 100.5), "the first contour keeps its gap at the key's original position");
+        assert!(covers(&end, 1, 100.5), "the second contour keeps its dash at the key's original position");
+        for (lengths, fitted) in [([10.0, 10.0], false), ([10.0, 15.0], false), ([10.0, 12.0], true)] {
+            let a = keyed(0.0, false, lengths, fitted);
+            let b = keyed(100.0, true, lengths, fitted);
+            let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+            let path = end.path_data().unwrap();
+            assert!(path.subpaths[0].anchors[0].p.x < path.subpaths[0].anchors.last().unwrap().p.x, "compatible dashes still turn the key");
+            if !fitted {
+                assert!(!covers(&end, 0, 100.5) && !covers(&end, 1, 100.5), "compatible exact dashes keep both gaps");
+            }
+        }
+    }
+
+    /// Two straight dashed contours, optionally running back from their right ends.
+    fn dashed_lines(lengths: [f64; 2], reversed: bool, pattern: Vec<f64>, offset: f64) -> Node {
+        let subpaths = lengths
+            .into_iter()
+            .enumerate()
+            .map(|(i, length)| {
+                let mut points = [Point::new(0.0, i as f64 * 20.0), Point::new(length, i as f64 * 20.0)];
+                if reversed {
+                    points.reverse();
+                }
+                SubPath::polyline(&points, false)
+            })
+            .collect();
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().dash = Some(Dash { pattern, offset, align_corners: false });
+        Node::path(NodeId(1), PathData::new(subpaths), appearance)
+    }
+
+    fn runs_right(node: &Node) -> bool {
+        let path = node.path_data().unwrap();
+        path.subpaths[0].anchors[0].p.x < path.subpaths[0].anchors.last().unwrap().p.x
+    }
+
+    #[test]
+    fn automatic_turning_checks_computed_dash_offsets() {
+        for (offset, turns) in [(0.0, true), (10000.0, true), (1e10, false)] {
+            let a = dashed_lines([1.0, 1.3], false, vec![0.1, 0.2], offset);
+            let b = dashed_lines([1.0, 1.3], true, vec![0.1, 0.2], offset);
+            let end = Lerp::new(&a, &b, (None, None)).at(1.0);
+            assert_eq!(runs_right(&end), turns, "offset {offset} must permit a common transformed offset");
+            let dash = end.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let own = b.appearance.stroke().unwrap().dash.as_ref().unwrap();
+            let distance = if turns { 0.15 } else { 0.85 };
+            let covered = |d: &Dash, u: f64| (u + d.offset).rem_euclid(d.pattern.iter().sum()) < d.pattern[0];
+            assert_eq!(covered(dash, distance), covered(own, 0.85), "dash placement at x = 0.15, offset {offset}");
+        }
+    }
+
+    #[test]
+    fn endpoint_picks_do_not_bypass_the_other_keys_dash_guard() {
+        for length in [100.0, 107.0, 115.0] {
+            let a = dashed_lines([100.0, length], false, vec![10.0, 5.0], 0.0);
+            let mut b = dashed_lines([100.0, length], true, vec![10.0, 5.0], 0.0);
+            // Anchor 1 is a middle anchor; the other key has an explicit start pick.
+            for sp in &mut b.path_data_mut().unwrap().subpaths {
+                sp.anchors.insert(1, Anchor::corner(sp.anchors[0].p.lerp(sp.anchors[1].p, 0.5)));
+            }
+            for pick in [Some(1), Some(usize::MAX), None] {
+                let end = Lerp::new(&a, &b, (Some(0), pick)).at(1.0);
+                assert_eq!(runs_right(&end), length != 107.0, "automatic B, length {length}, pick {pick:?}");
+                let start = Lerp::new(&b, &a, (pick, Some(0))).at(0.0);
+                assert_eq!(runs_right(&start), length != 107.0, "automatic A, length {length}, pick {pick:?}");
+            }
+            // Explicit picks still turn the whole key even if its dash phases disagree.
+            let end = Lerp::new(&a, &b, (Some(0), Some(2))).at(1.0);
+            assert!(runs_right(&end), "an explicit end pick sets the direction");
+            let blend = Lerp::new(&a, &a, (Some(1), None));
+            let start = blend.at(0.0);
+            assert!(!runs_right(&start), "the picked key reverses even when the other key cannot");
+            let second = &start.path_data().unwrap().subpaths[1];
+            assert!(second.anchors[0].p.x > second.anchors.last().unwrap().p.x, "the entire picked key reverses");
+            assert_eq!(runs_right(&blend.at(1.0)), length == 107.0, "the other key still needs compatible dashes");
+        }
+    }
+
+    #[test]
+    fn automatic_turning_checks_every_strokes_dash_offsets() {
+        let a = dashed_lines([100.0, 115.0], false, vec![10.0, 5.0], 0.0);
+        let b = dashed_lines([100.0, 115.0], true, vec![10.0, 5.0], 0.0);
+        assert!(runs_right(&Lerp::new(&a, &b, (None, None)).at(1.0)), "one compatible stroke can turn");
+        for (pattern, turns) in [(vec![10.0, 4.0], false), (vec![2.0], false), (vec![2.5], true), (vec![1.0, 2.0, 3.0], false)] {
+            let mut layered = b.clone();
+            let mut extra = layered.appearance.stroke().unwrap().clone();
+            extra.dash.as_mut().unwrap().pattern = pattern;
+            layered.appearance.items.push(AppearanceItem::Stroke(extra));
+            assert_eq!(runs_right(&Lerp::new(&a, &layered, (None, None)).at(1.0)), turns, "every stroke must permit the turn");
+            layered.appearance.items.reverse();
+            assert_eq!(runs_right(&Lerp::new(&a, &layered, (None, None)).at(1.0)), turns, "stroke order does not affect the guard");
+        }
+    }
+
+    #[test]
+    fn a_stationary_keys_arrowheads_do_not_block_the_other_keys_turn() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(None, None));
+        let blend = Lerp::new(&a, &b, (None, None));
+        assert!(blend.at(0.5).path_data().unwrap().bounds().unwrap().width() > 9.0, "the paired lines keep their width");
+        let original_start = arrowheads(&a).into_iter().find(|h| h.0 == Arrowhead::Diamond).unwrap();
+        assert!(arrowheads(&blend.at(0.0)).contains(&original_start), "the stationary start head stays on its contour");
+        assert!(runs_right(&blend.at(1.0)), "the arrowless key can turn");
+        // Turning the smaller key automatically remains unsafe, including with a pick on B.
+        for starts in [(None, None), (None, Some(0))] {
+            let blend = Lerp::new(&b, &a, starts);
+            assert!(runs_right(&blend.at(1.0)), "the smaller key keeps its direction");
+            assert!(arrowheads(&blend.at(1.0)).contains(&original_start), "the guarded start head stays on its contour");
+        }
+    }
+
+    #[test]
+    fn turning_open_subpaths_keeps_a_filled_paths_holes() {
+        // Two open triangles each, closed only by their fill: A's both run one way (no hole
+        // under nonzero), B's inner one runs back (a hole).
+        let tri = |c: Point, s: f64, back: bool| {
+            let mut pts = vec![c + Vec2::new(-s, s), c + Vec2::new(s, s), c + Vec2::new(0.0, -s)];
+            if back {
+                pts.reverse();
+            }
+            SubPath::polyline(&pts, false)
+        };
+        let a = PathData::new(vec![tri(Point::new(50.0, 50.0), 40.0, false), tri(Point::new(50.0, 50.0), 10.0, false)]);
+        let b = PathData::new(vec![tri(Point::new(250.0, 50.0), 40.0, false), tri(Point::new(250.0, 50.0), 10.0, true)]);
+        let near_b = PathPair::new(&a, &b, (None, None)).at(1.0);
+        for (got, want) in near_b.subpaths.iter().zip(&b.subpaths) {
+            assert!(got.area() * want.area() > 0.0, "each subpath keeps B's winding");
+        }
+        // Pick B's last anchor on its inner contour. Both contours must reverse together.
+        let explicit = PathPair::new(&a, &b, (Some(0), Some(5))).at(1.0);
+        for (got, want) in explicit.subpaths.iter().zip(&b.subpaths) {
+            assert!(got.area() * want.area() < 0.0, "both contours reverse to keep B's hole");
+        }
+        assert_eq!(explicit.subpaths[1].anchors[0].p, b.subpaths[1].anchors[2].p);
+    }
+
+    #[test]
+    fn a_turned_key_turns_its_arrowheads_and_width_profile() {
+        let stroked = |start: Option<crate::appearance::Arrowhead>, end, profile| {
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            if let Some(s) = ap.stroke_mut() {
+                (s.start_arrow, s.end_arrow, s.arrow_scale, s.profile) = (start, end, (50.0, 150.0), profile);
+            }
+            ap
+        };
+        let (a, b) = crossing_waves();
+        let two_contours = |mut waves: PathData, left: f64, right: f64| {
+            waves.subpaths.push(SubPath::polyline(&[Point::new(left, 120.0), Point::new(right, 120.0)], false));
+            waves
+        };
+        let (a, b) = (two_contours(a, 0.0, 200.0), two_contours(b, 200.0, 0.0));
+        let b_later_end = b.subpaths[0].anchors.len() + 1;
+        let line = |p: PathData, ap: Appearance| Node::path(NodeId(1), p, ap);
+        // B, drawn right to left, has its end arrowhead and its thin end on the left.
+        let taper = WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.0, 0.0)] };
+        let a = line(a, stroked(None, None, None));
+        let b = line(b, stroked(None, Some(crate::appearance::Arrowhead::Triangle), Some(taper)));
+        // Near B the steps run left to right, like A: the arrowhead and the thin end stay left.
+        let step = Lerp::new(&a, &b, (Some(0), Some(b_later_end))).at(1.0);
+        let s = step.appearance.stroke().unwrap();
+        assert_eq!((s.start_arrow.as_ref(), s.end_arrow.as_ref()), (Some(&crate::appearance::Arrowhead::Triangle), None));
+        assert_eq!(s.arrow_scale, (150.0, 50.0));
+        let p = s.profile.as_ref().unwrap();
+        assert!(p.at(0.0).0 < 1e-9 && (p.at(1.0).0 - 0.5).abs() < 1e-9 && (p.at(1.0).1 - 1.0).abs() < 1e-9, "{p:?}");
+        // Keys drawn the same way are left as they are.
+        let same = Lerp::new(&b, &b, (None, None)).at(1.0);
+        assert_eq!(same.appearance.stroke().unwrap().end_arrow.as_ref(), Some(&crate::appearance::Arrowhead::Triangle));
+    }
+
+    /// A stroke of weight 2 with `start` and `end` arrowheads placed at the tip, scaled 50% and 150%.
+    fn arrowed(start: Option<Arrowhead>, end: Option<Arrowhead>) -> Appearance {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        if let Some(s) = ap.stroke_mut() {
+            (s.start_arrow, s.end_arrow, s.arrow_align, s.arrow_scale) = (start, end, crate::ArrowAlign::Tip, (50.0, 150.0));
+        }
+        ap
+    }
+
+    /// Open lines from `x0` to `x1`, one at each of `ys`.
+    fn lines(x0: f64, x1: f64, ys: &[f64]) -> Vec<SubPath> {
+        ys.iter().map(|&y| SubPath::polyline(&[Point::new(x0, y), Point::new(x1, y)], false)).collect()
+    }
+
+    /// Each arrowhead `n`'s stroke draws: its kind, tip, direction and inset.
+    fn arrowheads(n: &Node) -> Vec<(Arrowhead, Point, Vec2, f64)> {
+        let (Some(path), Some(stroke)) = (n.stroke_path(), n.appearance.stroke()) else { return Vec::new() };
+        crate::arrow::stroke_pieces(&path, stroke).heads.into_iter().map(|h| (h.kind, h.tip, h.dir, h.inset)).collect()
+    }
+
+    /// `got` draws the arrowheads `want` does, each of a kind at the same tip, pointing the same way.
+    fn assert_same_arrowheads(got: &[(Arrowhead, Point, Vec2, f64)], want: &[(Arrowhead, Point, Vec2, f64)]) {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (kind, tip, dir, inset) in want {
+            let found = got.iter().any(|(k, p, d, i)| k == kind && p.distance(*tip) < 1e-9 && (*d - *dir).hypot() < 1e-9 && (i - inset).abs() < 1e-9);
+            assert!(found, "{kind:?} at {tip:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_turned_key_keeps_each_arrowhead_on_its_contour() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, None));
+        // B is drawn right to left: its start arrowhead on the line at y = 0, its end one at y = 20.
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let want = arrowheads(&b);
+        assert_eq!(want.len(), 2);
+        let blend = Lerp::new(&a, &b, (None, None));
+        // B turns, and steps before halfway take A's stroke and contour order.
+        let early = blend.at(0.25);
+        let subpaths = &early.path_data().unwrap().subpaths;
+        assert_eq!((subpaths[0].anchors[0].p, subpaths[1].anchors[0].p), (Point::new(25.0, 0.0), Point::new(25.0, 20.0)));
+        assert_same_arrowheads(&arrowheads(&blend.at(1.0)), &want);
+    }
+
+    #[test]
+    fn picking_a_later_end_keeps_each_arrowhead_on_its_contour() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let want = arrowheads(&b);
+        // Both keys run the same way; picking B's last anchor turns B anyway.
+        let step = Lerp::new(&a, &b, (Some(0), Some(3))).at(1.0);
+        let starts: Vec<Point> = step.path_data().unwrap().subpaths.iter().map(|sp| sp.anchors[0].p).collect();
+        assert!(starts.contains(&Point::new(110.0, 0.0)) && starts.contains(&Point::new(110.0, 20.0)), "{starts:?}");
+        assert_same_arrowheads(&arrowheads(&step), &want);
+    }
+
+    #[test]
+    fn picked_starts_keep_the_contour_order_and_arrowheads() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        // Picking A's start and the start of B's second line keeps both keys as drawn.
+        let step = Lerp::new(&a, &b, (Some(0), Some(2))).at(1.0);
+        let subpaths = &step.path_data().unwrap().subpaths;
+        assert_eq!((subpaths[0].anchors[0].p, subpaths[1].anchors[0].p), (Point::new(110.0, 0.0), Point::new(110.0, 20.0)));
+        assert_same_arrowheads(&arrowheads(&step), &arrowheads(&b));
+    }
+
+    #[test]
+    fn a_turned_key_with_fewer_contours_keeps_each_arrowhead_on_its_contour() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at(1.0);
+        // A's third line goes to a point in B, listed between B's two lines.
+        let subpaths = &step.path_data().unwrap().subpaths;
+        assert_eq!(subpaths.len(), 3);
+        assert_eq!((subpaths[0].anchors[0].p, subpaths[2].anchors[0].p), (Point::new(100.0, 20.0), Point::new(100.0, 0.0)));
+        assert_eq!(subpaths[1].anchors.len(), 2);
+        assert!(subpaths[1].anchors.iter().all(|x| x.p == subpaths[1].anchors[0].p), "{:?}", subpaths[1]);
+        assert_same_arrowheads(&arrowheads(&step), &arrowheads(&b));
+    }
+
+    #[test]
+    fn a_key_with_fewer_contours_keeps_its_end_arrowhead_off_the_added_ones() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at(1.0);
+        assert_eq!(step.path_data().unwrap().subpaths[2].anchors[0].p, Point::new(100.0, 20.0));
+        assert_same_arrowheads(&arrowheads(&step), &arrowheads(&b));
+        // With only an end head and one line of its own, the added lines go first.
+        let one = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0])), arrowed(None, Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &one, (None, None)).at(1.0);
+        assert_eq!(step.path_data().unwrap().subpaths[2].anchors[0].p, Point::new(100.0, 0.0));
+        assert_same_arrowheads(&arrowheads(&step), &arrowheads(&one));
+        // A turned key without arrowheads keeps the order.
+        let plain = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(None, None));
+        let subpaths = Lerp::new(&a, &plain, (None, None)).at(1.0).path_data().unwrap().subpaths.clone();
+        assert_eq!((subpaths[0].anchors[0].p, subpaths[1].anchors[0].p), (Point::new(100.0, 0.0), Point::new(100.0, 20.0)));
+    }
+
+    /// A compound path whose members hold open lines from `x0` to `x1`, one at each y of `groups`.
+    fn compound_lines(x0: f64, x1: f64, groups: &[&[f64]], ap: Appearance) -> Node {
+        let children = groups.iter().map(|ys| Arc::new(Node::path(NodeId(0), PathData::new(lines(x0, x1, ys)), Appearance::default()))).collect();
+        let mut n = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+        n.appearance = ap.into();
+        n
+    }
+
+    /// The y of each subpath's start, member by member.
+    fn member_ys(n: &Node) -> Vec<Vec<f64>> {
+        let NodeKind::Compound { children, .. } = &n.kind else { panic!("{:?}", n.kind) };
+        children.iter().map(|c| c.path_data().unwrap().subpaths.iter().map(|sp| sp.anchors[0].p.y).collect()).collect()
+    }
+
+    #[test]
+    fn a_turned_compound_key_keeps_each_arrowhead_and_member_on_its_contours() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0], &[20.0, 40.0]], arrowed(None, None));
+        let b = compound_lines(110.0, 100.0, &[&[0.0], &[20.0, 40.0]], arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at(1.0);
+        assert_same_arrowheads(&arrowheads(&step), &arrowheads(&b));
+        // Each member keeps its own lines, the turned stroke runs from the lowest line up.
+        assert_eq!(member_ys(&step), vec![vec![40.0, 20.0], vec![0.0]]);
+    }
+
+    #[test]
+    fn a_compound_step_keeps_its_members_when_the_turned_stroke_spans_part_of_one() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0], &[20.0, 40.0]], arrowed(None, None));
+        let b = compound_lines(110.0, 100.0, &[&[0.0], &[20.0]], arrowed(None, Some(Arrowhead::Triangle)));
+        // The shape is still A's (its members hold one line and two) while the stroke is already
+        // B's turned one, whose start head is on the line at y = 20, inside A's second member.
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        assert_eq!(member_ys(&step), vec![vec![20.0, 32.5], vec![0.0]]);
+    }
+
+    #[test]
+    fn arrowhead_guard_allows_a_plain_step_between_compound_and_plain_keys() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0, 20.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        for swap in [false, true] {
+            let step = if swap { Lerp::new(&b, &a, (None, None)).at_eased(0.5, 0.25) } else { Lerp::new(&a, &b, (None, None)).at_eased(0.5, 0.75) };
+            let path = step.path_data().unwrap();
+            let contour = &path.subpaths[0];
+            assert!(contour.anchors[0].p.distance(contour.anchors.last().unwrap().p) > 5.0, "paired lines retain their length");
+            let heads = arrowheads(&step);
+            let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+            assert_eq!(diamond.1.y, 0.0, "the start head stays on its original contour");
+        }
+    }
+
+    #[test]
+    fn arrowhead_guard_applies_to_middle_and_unknown_anchor_picks() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, None));
+        let b = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(110.0, 0.0), Point::new(105.0, 0.0), Point::new(100.0, 0.0)], false)),
+            arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)),
+        );
+        for pick in [1, usize::MAX] {
+            let step = Lerp::new(&a, &b, (None, Some(pick))).at_eased(0.75, 0.75);
+            let heads = arrowheads(&step);
+            let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+            assert_eq!(diamond.1.y, 0.0, "a non-endpoint pick keeps the original start head off padding");
+        }
+    }
+
+    #[test]
+    fn automatic_turning_does_not_move_a_single_contours_start_head_to_padding() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let b = Node::path(NodeId(2), PathData::new(lines(110.0, 100.0, &[0.0])), arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.75, 0.75);
+        let heads = arrowheads(&step);
+        let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+        assert_eq!(diamond.1.y, 0.0, "the original start head stays on its original contour");
+    }
+
+    #[test]
+    fn automatic_turning_keeps_a_grouped_start_head_off_an_added_member() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = compound_lines(110.0, 100.0, &[&[0.0, 20.0]], arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        let heads = arrowheads(&step);
+        let diamond = heads.iter().find(|head| head.0 == Arrowhead::Diamond).unwrap();
+        assert_eq!(diamond.1.y, 0.0, "the original start head stays in its original member");
+        assert_eq!(step.children().unwrap().len(), 2, "the member grouping is preserved");
+    }
+
+    #[test]
+    fn a_compound_step_puts_the_member_with_the_end_arrowhead_last() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = compound_lines(100.0, 110.0, &[&[0.0], &[20.0]], arrowed(None, Some(Arrowhead::Triangle)));
+        // A's first member holds both of B's lines, so it goes last, after the line added for A's
+        // third one, and the end head stays on the line at y = 20.
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        assert_eq!(member_ys(&step), vec![vec![32.5], vec![0.0, 20.0]]);
+    }
+
+    /// A square blended to a straight line: every step keeps its closing segment, whichever key
+    /// the line is, and the line drawn either way gives the same steps.
+    #[test]
+    fn closed_shape_blended_to_a_line_stays_closed_either_way() {
+        let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+        let line = |y0: f64, y1: f64| PathData::single(SubPath::polyline(&[Point::new(350.0, y0), Point::new(350.0, y1)], false));
+        let down = PathPair::new(&square, &line(100.0, 200.0), (None, None));
+        // The steps nearer the line were open, one segment short.
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &down.at(t).subpaths[0];
+            assert!(sp.closed && sp.segment_count() == 4, "the step at {t} is closed with 4 segments: {sp:?}");
+        }
+        // Key order does not matter.
+        let up_first = PathPair::new(&line(100.0, 200.0), &square, (None, None)).at(0.25);
+        assert!(up_first.subpaths[0].closed, "the step nearer a line given as the first key is closed");
+        // The line drawn upwards gives the same middle step (it twisted).
+        let sorted = |p: PathData| {
+            let mut v: Vec<(i64, i64)> = p.subpaths[0].anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let up = PathPair::new(&square, &line(200.0, 100.0), (None, None));
+        assert_eq!(sorted(down.at(0.5)), sorted(up.at(0.5)), "the line's direction does not change the steps");
+    }
+
+    /// A line's pen pressure, blended to a square, runs out along the line and back, so the steps
+    /// beside the line match its pressure at each end, whichever way the line was drawn.
+    #[test]
+    fn a_line_blended_to_a_square_keeps_its_pressure_at_its_ends() {
+        let keyed = |path: PathData, pressure: Option<PressureProfile>| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                s.pressure = pressure;
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let square = keyed(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), None);
+        let line = |y0: f64, y1: f64| {
+            let path = PathData::single(SubPath::polyline(&[Point::new(350.0, y0), Point::new(350.0, y1)], false));
+            keyed(path, Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }))
+        };
+        for (y0, y1) in [(100.0, 200.0), (200.0, 100.0)] {
+            let step = Lerp::new(&square, &line(y0, y1), (None, None)).at(1.0);
+            let path = step.path_data().cloned().unwrap_or_else(|| panic!("a path"));
+            let sp = &path.subpaths[0];
+            let s = step.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+            let pressure = |f: f64| s.pressure.as_ref().map_or(PressureProfile::MID, |p| p.at(f));
+            // The step's start and its point half way along are the line's two ends.
+            let (start, half) = (sp.anchors[0].p, sp.anchors[sp.anchors.len() / 2].p);
+            assert!((start.y - half.y).abs() > 99.0, "the step runs along the line and back: {sp:?}");
+            let want = |p: Point| if (p.y - y1).abs() < 1e-6 { 1.0 } else { 0.0 };
+            assert!((pressure(0.0) - want(start)).abs() < 1e-6, "pressure at the start {start:?}: {:?}", s.pressure);
+            assert!((pressure(0.5) - want(half)).abs() < 1e-6, "pressure half way at {half:?}: {:?}", s.pressure);
+        }
+        // A width profile with one sample is wide on one side all along the line: its sides swap
+        // where the step turns back, with no blend between them.
+        let mut wide = line(100.0, 200.0);
+        if let Some(s) = wide.appearance.stroke_mut() {
+            s.profile = Some(WidthProfile { points: vec![(0.5, 2.0, 0.0)] });
+        }
+        let s = Lerp::new(&square, &wide, (None, None)).at(1.0).appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        let side = |f: f64| s.profile.as_ref().map(|p| p.at(f));
+        assert_eq!(
+            (side(0.1), side(0.4), side(0.6), side(0.9)),
+            (Some((2.0, 0.0)), Some((2.0, 0.0)), Some((0.0, 2.0)), Some((0.0, 2.0))),
+            "{:?}",
+            s.profile
+        );
+    }
+
+    /// A width profile read out and back gives the key's widths on the way out and the same widths
+    /// with their sides swapped on the way back, its curve unchanged by the samples added at the ends.
+    #[test]
+    fn a_folded_width_profile_reads_the_same_curve_out_and_back() {
+        let key = [(0.25, 0.0, 1.0), (0.75, 2.0, 3.0)];
+        let pts: Vec<(f64, (f64, f64))> = key.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+        let fold: Vec<(f64, f64, f64)> =
+            folded(&pts, |f| WidthProfile::at_points(&key, f), |(l, r)| (r, l)).into_iter().map(|(t, (l, r))| (t, l, r)).collect();
+        // At the far end itself (u = 1) the path turns back, and the way out's widths hold there.
+        for u in [0.0, 0.1, 0.375, 0.6, 0.9, 0.999] {
+            let (l, r) = WidthProfile::at_points(&key, u);
+            let (ol, or) = WidthProfile::at_points(&fold, u / 2.0);
+            let (bl, br) = WidthProfile::at_points(&fold, 1.0 - u / 2.0);
+            assert!((ol - l).abs() < 1e-9 && (or - r).abs() < 1e-9, "out at {u}: {:?} against {:?}", (ol, or), (l, r));
+            assert!((bl - r).abs() < 1e-9 && (br - l).abs() < 1e-9, "back at {u}: {:?} against {:?}", (bl, br), (l, r));
+        }
+    }
+
+    /// An open line grown to more anchors gets them at equal spacing (halving the longest segment
+    /// gave 100, 150, 175, 200).
+    #[test]
+    fn grown_line_spaces_its_new_anchors_evenly() {
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 100.0), Point::new(0.0, 200.0)], false);
+        grow(&mut sp, 4);
+        let ys: Vec<f64> = sp.anchors.iter().map(|a| a.p.y).collect();
+        assert_eq!(ys.len(), 4);
+        for (y, want) in ys.iter().zip([100.0, 100.0 + 100.0 / 3.0, 100.0 + 200.0 / 3.0, 200.0]) {
+            assert!((y - want).abs() < 1e-3, "anchors at thirds: {ys:?}");
+        }
+    }
+
+    /// A line whose ends lie equally near the start of the closed shape it blends to gives the
+    /// same steps whichever way it was drawn.
+    #[test]
+    fn a_line_with_ends_equally_near_the_closed_start_blends_alike_either_way() {
+        let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, -100.0), Point::new(100.0, 100.0), Point::new(-100.0, 100.0)], true));
+        let line = |x0: f64, x1: f64| PathData::single(SubPath::polyline(&[Point::new(x0, 0.0), Point::new(x1, 0.0)], false));
+        let sorted = |p: PathData| {
+            let mut v: Vec<(i64, i64)> = p.subpaths[0].anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let right = PathPair::new(&triangle, &line(-100.0, 100.0), (None, None)).at(0.5);
+        let left = PathPair::new(&triangle, &line(100.0, -100.0), (None, None)).at(0.5);
+        assert_eq!(sorted(right), sorted(left), "the line's direction does not change the steps");
+    }
+
+    /// An open subpath of many anchors, run along itself and back, can outgrow the closed one it
+    /// pairs with by more than `grow` adds: every step still holds all of its anchors, the way
+    /// back included.
+    #[test]
+    fn a_long_line_blended_to_a_square_keeps_its_way_back() {
+        let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+        let n = 10_600;
+        let pts: Vec<Point> = (0..n).map(|i| Point::new(350.0, 100.0 + i as f64 / 100.0)).collect();
+        let line = PathData::single(SubPath::polyline(&pts, false));
+        let step = PathPair::new(&square, &line, (None, None)).at(0.5);
+        let sp = &step.subpaths[0];
+        assert!(sp.closed);
+        assert_eq!(sp.anchors.len(), 2 * n - 2, "every anchor of the line out and back is in the step");
+    }
+
+    /// A Blend tool click on a line that is a later subpath starts the line there, though the
+    /// other end lies nearer the closed shape's start.
+    #[test]
+    fn a_clicked_line_in_a_later_subpath_runs_from_the_click() {
+        let square = |x0: f64, y0: f64| shapes::rectangle(Rect::new(x0, y0, x0 + 10.0, y0 + 10.0));
+        let line = SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false);
+        let a = PathData::new(square(0.0, 0.0).subpaths.into_iter().chain([line]).collect());
+        let b = PathData::new(square(200.0, 0.0).subpaths.into_iter().chain(square(80.0, 20.0).subpaths).collect());
+        // Anchor 5 is the line's second anchor, its end at x = 110.
+        let first = PathPair::new(&a, &b, (Some(5), None)).at(0.0).subpaths[1].anchors[0].p;
+        assert_eq!(first, Point::new(110.0, 0.0));
+    }
+
+    /// A closed path that is a single point, blended to an open line, takes the line's open ends:
+    /// the line is not run out and back.
+    #[test]
+    fn a_closed_point_blended_to_a_line_stays_open() {
+        let point = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.0, 0.0)], true));
+        let line = PathData::single(SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false));
+        let sp = &PathPair::new(&point, &line, (None, None)).at(0.5).subpaths[0];
+        assert!(!sp.closed && sp.anchors.len() == 2, "{sp:?}");
+    }
+
+    /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
+    /// path's later member or of a path in a group: anchor 4 is the second square's first.
+    #[test]
+    fn clicked_start_points_on_later_subpaths_pair_up() {
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let turned = |x: f64| {
+            let mut s = square(x);
+            s.subpaths[0].anchors.rotate_left(2);
+            s
+        };
+        let two = |x: f64, second: PathData| PathData::new(square(x).subpaths.into_iter().chain(second.subpaths).collect());
+        let (a, b) = (two(0.0, square(20.0)), two(100.0, turned(120.0)));
+        let height = |p: &PathData| PathData::single(p.subpaths[1].clone()).bounds().unwrap().height();
+        // Both second squares started at their anchor 0: opposite corners pair, the step is a point.
+        assert!(height(&PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+        // b's second square started at its first corner again: like corners pair.
+        assert!((height(&PathPair::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        // The first squares keep their own pairing either way.
+        assert!(
+            (PathData::single(PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5).subpaths[0].clone()).bounds().unwrap().height() - 10.0).abs() < 1e-6
+        );
+        // The same through a compound path's second member and a group's second path.
+        let leaf = |p: PathData| Arc::new(Node::path(NodeId(0), p, Appearance::default_art()));
+        let compound = |x: f64, second: PathData| {
+            Node::new(NodeId(0), NodeKind::Compound { children: vec![leaf(square(x)), leaf(second)], rule: FillRule::NonZero })
+        };
+        let group = |x: f64, second: PathData| Node::new(NodeId(0), NodeKind::Group { children: vec![leaf(square(x)), leaf(second)], clip: false });
+        let second_height = |n: &Node| match &n.kind {
+            NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => children[1].geometric_bounds().unwrap().height(),
+            _ => panic!("not a compound path or group: {n:?}"),
+        };
+        for (a, b) in [(compound(0.0, square(20.0)), compound(100.0, turned(120.0))), (group(0.0, square(20.0)), group(100.0, turned(120.0)))] {
+            assert_eq!(start_anchor_count(&a), 8);
+            assert_eq!(start_point(&b, 6), Some(Point::new(120.0, 0.0)));
+            assert!(second_height(&Lerp::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+            assert!((second_height(&Lerp::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        }
+    }
+
+    /// A live rectangle `w` by `h` at `(x, 0)` with every corner radius `r`.
+    fn rounded(x: f64, w: f64, h: f64, r: f64) -> Node {
+        let live =
+            LiveShape::Rectangle { w, h, radii: [r; 4], kinds: [CornerKind::Round; 4], radii_relative: false, xf: Affine::translate((x, 0.0)) };
+        let mut n = Node::path(NodeId(1), live.to_path(), Appearance::default());
+        if let NodeKind::Path { live: l, .. } = &mut n.kind {
+            *l = Some(Box::new(live));
+        }
+        n
+    }
+
+    /// The step's live radii, after checking that every curve of its outline is a circular arc of
+    /// that radius about the matching corner center.
+    fn round_step_radii(step: &Node) -> [f64; 4] {
+        let Some(LiveShape::Rectangle { radii, .. }) = step.live_shape() else { panic!("a live rectangle step: {step:?}") };
+        let r = radii[0];
+        let b = step.path_data().and_then(|p| p.bounds()).unwrap_or_default();
+        let centers = [(b.x0 + r, b.y0 + r), (b.x1 - r, b.y0 + r), (b.x1 - r, b.y1 - r), (b.x0 + r, b.y1 - r)].map(|(x, y)| Point::new(x, y));
+        let path = step.path_data().map(|p| p.to_bezpath()).unwrap_or_default();
+        let curves = path.segments().filter(|s| matches!(s, craft_geom::kurbo::PathSeg::Cubic(_))).count();
+        assert_eq!(curves, if r > 1e-9 { 4 } else { 0 }, "one arc per corner: {path:?}");
+        for seg in path.segments() {
+            if let craft_geom::kurbo::PathSeg::Cubic(c) = seg {
+                for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let p = c.eval(u);
+                    let d = centers.iter().map(|q| (p - *q).hypot()).fold(f64::INFINITY, f64::min);
+                    assert!((d - r).abs() < 0.01 * r.max(1.0), "{p:?} is {d} from its corner center, not {r}");
+                }
+            }
+        }
+        *radii
+    }
+
+    /// Steps between live rectangles are live rectangles whose corner radii lie between the keys'.
+    #[test]
+    fn steps_between_rounded_rectangles_keep_round_corners() {
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        for r in round_step_radii(&blend.at(0.5)) {
+            assert!((r - 20.0).abs() < 1e-9, "{r}");
+        }
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 0.0), &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            for r in round_step_radii(&blend.at(t)) {
+                assert!((r - 30.0 * t).abs() < 1e-9, "{t}: {r}");
+            }
+        }
+        // A radius too large for its rectangle counts as the radius it draws.
+        let blend = Lerp::new(&rounded(0.0, 20.0, 20.0, 100.0), &rounded(300.0, 200.0, 200.0, 10.0), (None, None));
+        for r in round_step_radii(&blend.at(0.5)) {
+            assert!((r - 10.0).abs() < 1e-9, "{r}");
+        }
+        // Keys turned differently keep the anchor-by-anchor route.
+        let mut turned = rounded(300.0, 200.0, 60.0, 30.0);
+        turned.transform(Affine::rotate(0.5), false);
+        assert!(matches!(Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &turned, (None, None)).shape, Shape::Path { .. }));
+        let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+        let mut b = rounded(300.0, 100.0, 100.0, 30.0);
+        a.transform(Affine::rotate(30.0_f64.to_radians()), false);
+        b.transform(Affine::rotate(390.0_f64.to_radians()), false);
+        let blend = Lerp::new(&a, &b, (None, None));
+        assert!(matches!(&blend.shape, Shape::LiveRect(_)));
+        let step = blend.at(0.5);
+        let Some(LiveShape::Rectangle { xf, .. }) = step.live_shape() else { panic!("a live rectangle step") };
+        let Some(LiveShape::Rectangle { xf: first, .. }) = a.live_shape() else { panic!("a live rectangle key") };
+        assert_eq!(xf.as_coeffs()[..4], first.as_coeffs()[..4]);
+        for starts in [(Some(0), None), (None, Some(0))] {
+            assert!(matches!(Lerp::new(&a, &b, starts).shape, Shape::Path { .. }));
+        }
+        b.transform(Affine::scale_non_uniform(-1.0, 1.0), false);
+        assert!(matches!(Lerp::new(&a, &b, (None, None)).shape, Shape::Path { .. }));
+        for scale in [1.0, 1e-200] {
+            let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+            let mut b = rounded(300.0, 100.0, 100.0, 30.0);
+            a.transform(Affine::scale_non_uniform(scale, scale * 1e-12), false);
+            b.transform(Affine::scale_non_uniform(scale, -scale * 1e-12), false);
+            assert!(matches!(Lerp::new(&a, &b, (None, None)).shape, Shape::Path { .. }));
+        }
+        // Keys whose corner kinds differ keep the anchor-by-anchor route.
+        let mut kinds = [CornerKind::Round; 4];
+        kinds[2] = CornerKind::InvertedRound;
+        let live = LiveShape::Rectangle { w: 200.0, h: 60.0, radii: [30.0; 4], kinds, radii_relative: false, xf: Affine::translate((300.0, 0.0)) };
+        let mut inverted = Node::path(NodeId(1), live.to_path(), Appearance::default());
+        if let NodeKind::Path { live: l, .. } = &mut inverted.kind {
+            *l = Some(Box::new(live));
+        }
+        let blend = Lerp::new(&rounded(0.0, 100.0, 100.0, 10.0), &inverted, (None, None));
+        assert!(matches!(blend.shape, Shape::Path { .. }));
+        // The last step is the inverted key's outline.
+        assert_eq!(blend.at(1.0).path_data().and_then(|p| p.bounds()), inverted.path_data().and_then(|p| p.bounds()));
+        // Each step keeps the fill rule of the key it is nearer.
+        let mut a = rounded(0.0, 100.0, 100.0, 10.0);
+        if let NodeKind::Path { rule, .. } = &mut a.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let blend = Lerp::new(&a, &rounded(300.0, 200.0, 60.0, 30.0), (None, None));
+        assert!(matches!(&blend.shape, Shape::LiveRect(_)));
+        let rule = |n: &Node| match &n.kind {
+            NodeKind::Path { rule, .. } => *rule,
+            _ => panic!("a path step: {n:?}"),
+        };
+        assert_eq!(rule(&blend.at(0.25)), FillRule::EvenOdd);
+        assert_eq!(rule(&blend.at(0.75)), FillRule::NonZero);
+    }
+
+    /// A step between two distorted images has its corners between the keys' corners.
+    #[test]
+    fn steps_between_distorted_images_have_corners_between_theirs() {
+        let image = |q: [(f64, f64); 4]| {
+            let im = crate::ImageObject {
+                key: "k".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+            n.set_image_corners(q.map(|(x, y)| Point::new(x, y))).unwrap();
+            n
+        };
+        let a = image([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        let b = image([(200.0, 0.0), (300.0, 0.0), (280.0, 100.0), (220.0, 100.0)]);
+        let mid = Lerp::new(&a, &b, (None, None)).at(0.5);
+        let want = [(120.0, 0.0), (180.0, 0.0), (190.0, 100.0), (110.0, 100.0)];
+        let got = mid.image_corners().unwrap();
+        for (g, (x, y)) in got.iter().zip(want) {
+            assert!(g.distance(Point::new(x, y)) < 1e-9, "{got:?}");
+        }
+        // Toward a key flipped left to right, the middle step's corners would meet: each step
+        // there keeps the nearer key's corners, whether that key is distorted or not.
+        let flipped = image([(60.0, 0.0), (40.0, 0.0), (0.0, 100.0), (100.0, 100.0)]);
+        let mirror = image([(100.0, 0.0), (0.0, 0.0), (0.0, 100.0), (100.0, 100.0)]);
+        assert!(!mirror.is_distorted_image());
+        for (b, t) in [(&flipped, 0.5), (&mirror, 0.5), (&mirror, 0.45)] {
+            let got = Lerp::new(&a, b, (None, None)).at(t).image_corners().unwrap();
+            let near = (if t < 0.5 { &a } else { b }).image_corners().unwrap();
+            assert!(got.iter().zip(near).all(|(g, w)| g.distance(w) < 1e-9), "{t}: {got:?} against {near:?}");
+        }
+        // Toward an image whose transform has no height, neither the step's corners nor the
+        // nearer key's pass the check: the step is placed as that key is.
+        let mut flat = image([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let collapsed = Affine::new([-3.0, 0.0, 0.0, 0.0, 100.0, 0.0]);
+        if let NodeKind::Image(im) = &mut flat.kind {
+            im.xf = collapsed;
+        }
+        let step = Lerp::new(&a, &flat, (None, None)).at(0.5);
+        let NodeKind::Image(im) = &step.kind else { panic!("an image") };
+        assert_eq!(im.xf, collapsed);
+        assert!(!step.is_distorted_image() && step.extras().image_quad.is_none());
+    }
+
     fn key(x: f64) -> Arc<Node> {
-        Arc::new(Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
+        Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
     }
 
     #[test]
@@ -1838,6 +3651,28 @@ mod tests {
         let pinned = BlendSpec { spine: Some(path), key_anchors: vec![0, 1, 2], ..Default::default() };
         let (moved, _) = blend_spine(&[key(0.0), key(100.0), key(300.0)], &pinned).unwrap();
         assert_eq!(moved.subpaths[0].anchors[2].p, Point::new(305.0, 5.0));
+    }
+
+    #[test]
+    fn a_blend_without_a_spine_has_a_layout_line_through_its_key_centers() {
+        let at =
+            |x: f64, y: f64| Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x - 5.0, y - 5.0, x + 5.0, y + 5.0)), Appearance::default()));
+        let line_of = |path: &PathData| path.subpaths.iter().flat_map(|s| s.anchors.iter().map(|a| a.p)).collect::<Vec<_>>();
+        // A stored spine is ignored once the blend is made without one.
+        let stored = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(300.0, 50.0)], false));
+        let spec = BlendSpec { no_spine: true, spine: Some(stored), ..Default::default() };
+        for keys in [vec![at(10.0, 20.0), at(110.0, 20.0)], vec![at(10.0, 20.0), at(110.0, 20.0), at(110.0, 220.0), at(-40.0, 0.0)]] {
+            assert!(blend_spine(&keys, &spec).is_none(), "still no spine");
+            let line = blend_layout_line(&keys, &spec).unwrap();
+            assert_eq!(line.subpaths.len(), 1);
+            assert!(!line.subpaths[0].closed);
+            let centers: Vec<Point> = keys.iter().map(|k| center_of(k)).collect();
+            assert_eq!(line_of(&line), centers, "in key order");
+        }
+        // With a spine, the layout line is the spine.
+        let keys = vec![key(0.0), key(100.0), key(300.0)];
+        assert_eq!(blend_layout_line(&keys, &BlendSpec::default()), blend_spine(&keys, &BlendSpec::default()).map(|(p, _)| p));
+        assert!(blend_layout_line(&keys[..1], &spec).is_none(), "one key");
     }
 
     #[test]
@@ -1889,6 +3724,220 @@ mod tests {
         assert!((angle - std::f64::consts::FRAC_PI_4).abs() < 0.05, "faces the in handle at (50, 50): {angle}");
         let (_, end) = sp.at_length(sp.length());
         assert!(end.is_finite(), "{end}");
+    }
+
+    /// [`Spine::at_length`] by walking the segments from the first, as a reference for the search.
+    fn walked_at_length(sp: &Spine, s: f64) -> (Point, f64) {
+        let s = if s.is_finite() { s.clamp(0.0, sp.length()) } else { 0.0 };
+        let n = sp.subpath.segment_count();
+        let mut start = 0.0;
+        for i in 0..n {
+            let c = sp.subpath.segment(i);
+            let end = sp.anchor_length(i + 1).unwrap_or(sp.length());
+            if s <= end || i + 1 == n {
+                let local_s = (s - start).max(0.0) / (end - start).max(1e-12) * c.arclen(1e-9);
+                let t = c.inv_arclen(local_s, 1e-9).clamp(0.0, 1.0);
+                let e = c.eval(t);
+                let tv = c.deriv().eval(t).to_vec2();
+                let tv = if tv.hypot2() < 1e-24 { c.eval((t + 1e-3).min(1.0)) - c.eval((t - 1e-3).max(0.0)) } else { tv };
+                return (Point::new(e.x, e.y), tv.y.atan2(tv.x));
+            }
+            start = end;
+        }
+        panic!("a spine without segments")
+    }
+
+    /// The search picks the same segment as walking them in order, so points and tangents stay the
+    /// same: on open and closed spines, one segment, curves, and zero-length segments whose anchors
+    /// share an arc length; at every anchor, between anchors, at both ends, past them, and for
+    /// values that are not finite.
+    #[test]
+    fn spine_lookup_matches_walking_the_segments() {
+        let p = Point::new;
+        let bow = SubPath::new(
+            vec![Anchor::smooth(p(0.0, 0.0), p(50.0, 50.0)), Anchor::smooth(p(100.0, 0.0), p(150.0, -50.0)), Anchor::corner(p(200.0, 0.0))],
+            false,
+        );
+        let spines = [
+            SubPath::polyline(&[p(0.0, 0.0), p(10.0, 0.0), p(10.0, 0.0), p(10.0, 0.0), p(30.0, 5.0), p(30.0, 5.0)], false),
+            SubPath::polyline(&[p(0.0, 0.0), p(0.0, 0.0), p(40.0, 0.0), p(40.0, 30.0)], true),
+            SubPath::polyline(&[p(0.0, 0.0), p(40.0, 0.0), p(40.0, 30.0), p(0.0, 0.0)], true),
+            SubPath::polyline(&[p(0.0, 0.0), p(25.0, 25.0)], false),
+            SubPath::polyline(&[p(0.0, 0.0), p(25.0, 25.0)], true),
+            bow.clone(),
+            SubPath { closed: true, ..bow },
+        ];
+        for sub in spines {
+            let sp = Spine::new(&PathData::single(sub)).unwrap();
+            let len = sp.length();
+            let mut lengths = vec![0.0, len, -1.0, len + 1.0, -len, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN];
+            lengths.extend(sp.anchors.iter().flat_map(|&a| [a, a - 1e-9, a + 1e-9]));
+            lengths.extend((0..=400).map(|k| len * k as f64 / 400.0));
+            for s in lengths {
+                assert_eq!(sp.at_length(s), walked_at_length(&sp, s), "s = {s} on {:?}", sp.anchors);
+            }
+        }
+    }
+
+    /// Finding the segment for an arc length on a spine of thousands of segments takes a few
+    /// comparisons, not one for each segment before it.
+    #[test]
+    fn spine_lookup_compares_a_few_segment_ends() {
+        let pts: Vec<Point> = (0..=4096).map(|i| Point::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 })).collect();
+        let sp = Spine::new(&PathData::single(SubPath::polyline(&pts, false))).unwrap();
+        let n = sp.subpath.segment_count();
+        assert_eq!(n, 4096);
+        for s in [sp.length() - 0.5, sp.length(), sp.length() / 2.0, 0.25] {
+            let mut compared = 0;
+            let i = segment_at(&sp.anchors, n, s, || compared += 1);
+            assert!(compared <= 13, "{compared} comparisons at {s}");
+            assert_eq!(sp.at_length(s), walked_at_length(&sp, s));
+            assert!(sp.anchors[i] <= s && (i + 1 == n || s <= sp.anchors[i + 1]), "segment {i} at {s}");
+        }
+    }
+
+    /// [`spread_anchors`] by measuring the whole spine again for each key and walking its segments
+    /// from the last, as a reference for the measurement kept up to date between keys.
+    fn rebuilt_spread_anchors(path: &mut PathData, k: usize) -> Option<Vec<usize>> {
+        let total = Spine::new(path)?.length();
+        let closed = path.subpaths.first().is_some_and(|s| s.closed);
+        let mut out = vec![0usize];
+        for i in 1..k.saturating_sub(1) {
+            let s = total * i as f64 / (k - 1) as f64;
+            let spine = Spine::new(path)?;
+            let sp = path.subpaths.first_mut()?;
+            let n = sp.segment_count();
+            let seg = (0..n).rev().find(|i| spine.anchor_length(*i).is_some_and(|l| l <= s)).unwrap_or(0);
+            let from = spine.anchor_length(seg).unwrap_or(0.0);
+            let to = spine.anchor_length(seg + 1).unwrap_or(spine.length());
+            out.push(if s - from < 0.01 {
+                seg
+            } else if to - s < 0.01 {
+                (seg + 1) % sp.anchors.len().max(1)
+            } else {
+                let c = sp.segment(seg);
+                let arc = c.arclen(1e-4).max(1e-12);
+                let t = c.inv_arclen((s - from) / (to - from).max(1e-12) * arc, 1e-4).clamp(1e-4, 1.0 - 1e-4);
+                sp.insert_anchor(seg, t)
+            });
+        }
+        let last = path.subpaths.first().map_or(0, |sp| if closed { 0 } else { sp.anchors.len().saturating_sub(1) });
+        out.push(last);
+        Some(out)
+    }
+
+    /// Spreading keys along a spine measured once and kept up to date gives the same anchors and
+    /// the same spine as measuring it again for each key: on open and closed polylines and curves,
+    /// zero-length segments, keys exactly on anchors, keys within, at and just past a hundredth of
+    /// a point from an anchor, a closed curve whose keys go round past its first anchor, many keys
+    /// in one segment, and paths with no segment. The closed spines open as [`pin_spine`] opens
+    /// them.
+    #[test]
+    fn spreading_keys_matches_measuring_the_spine_for_each_key() {
+        let p = Point::new;
+        let bow = SubPath::new(
+            vec![Anchor::smooth(p(0.0, 0.0), p(50.0, 50.0)), Anchor::smooth(p(100.0, 0.0), p(150.0, -50.0)), Anchor::corner(p(200.0, 0.0))],
+            false,
+        );
+        let mut spines = vec![
+            PathData::default(),
+            PathData::single(SubPath::default()),
+            PathData::single(SubPath::polyline(&[p(5.0, 5.0)], false)),
+            PathData::single(SubPath::polyline(&[p(5.0, 5.0), p(5.0, 5.0)], false)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(100.0, 0.0)], false)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(100.0, 0.0)], true)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(10.0, 0.0), p(20.0, 0.0), p(30.0, 0.0)], false)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(10.0, 0.0), p(10.0, 0.0), p(10.0, 0.0), p(30.0, 5.0), p(30.0, 5.0)], false)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(0.0, 0.0), p(40.0, 0.0), p(40.0, 30.0)], true)),
+            PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(40.0, 0.0), p(40.0, 30.0), p(0.0, 0.0)], true)),
+            PathData::single(bow.clone()),
+            PathData::single(SubPath { closed: true, ..bow }),
+            shapes::ellipse(Rect::new(0.0, 0.0, 120.0, 80.0)),
+        ];
+        // An anchor near where the middle of three keys goes, 10 along a spine 20 long.
+        for d in [0.0, 0.005, 0.0099, 0.01, 0.0101, 0.02] {
+            for x in [10.0 - d, 10.0 + d] {
+                spines.push(PathData::single(SubPath::polyline(&[p(0.0, 0.0), p(x, 0.0), p(20.0, 0.0)], false)));
+            }
+        }
+        let mut compared = 0;
+        for spine in &spines {
+            for k in (0..=12).chain([17, 50, 200]) {
+                let (mut a, mut b) = (spine.clone(), spine.clone());
+                let (ka, kb) = (spread_anchors(&mut a, k), rebuilt_spread_anchors(&mut b, k));
+                assert_eq!(ka, kb, "{k} keys on {spine:?}");
+                assert_eq!(a, b, "{k} keys on {spine:?}");
+                if let (Some(mut ka), Some(mut kb)) = (ka, kb) {
+                    let (mut sa, mut sb) = (a.subpaths[0].clone(), b.subpaths[0].clone());
+                    open_at_start(&mut sa, &mut ka);
+                    open_at_start(&mut sb, &mut kb);
+                    assert_eq!((sa, ka), (sb, kb), "{k} keys on {spine:?}, opened");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 200, "{compared} spreads compared");
+    }
+
+    /// Spreading 1,000 keys along a spine of 4,096 segments flattens the spine once and then only
+    /// the two halves of each split segment, finds each key's segment in a few comparisons, and
+    /// measures about as many segments as the spine ends up with, not the whole spine per key.
+    #[test]
+    fn spreading_keys_measures_the_spine_once() {
+        let pts: Vec<Point> = (0..=4096).map(|i| Point::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 })).collect();
+        let mut path = PathData::single(SubPath::polyline(&pts, false));
+        let (mut whole, mut segments, mut measured, mut compared) = (0, 0, 0, 0);
+        let ka = spread_anchors_with(&mut path, 1000, |w| match w {
+            SpreadWork::WholePath => whole += 1,
+            SpreadWork::Segment => segments += 1,
+            SpreadWork::Measure => measured += 1,
+            SpreadWork::Compare => compared += 1,
+        })
+        .unwrap();
+        assert_eq!(ka.len(), 1000);
+        let n = path.subpaths[0].segment_count();
+        assert!(n > 4096 + 900, "{n} segments");
+        assert_eq!(whole, 1);
+        assert!(segments <= 2 * 998, "{segments} segments flattened");
+        assert!(compared <= 998 * 14, "{compared} comparisons");
+        assert!(measured <= 4096 + n + 3 * 1000, "{measured} segments measured for {n}");
+        let mut reference = PathData::single(SubPath::polyline(&pts, false));
+        assert_eq!(rebuilt_spread_anchors(&mut reference, 1000), Some(ka));
+        assert_eq!(reference, path);
+    }
+
+    /// A spine so large that its length overflows spreads no keys, and is left as it was, rather
+    /// than getting an anchor split at a parameter that is not a number. Two keys, which split
+    /// nothing, get no anchors either.
+    #[test]
+    fn spreading_keys_along_a_spine_whose_length_overflows_changes_nothing() {
+        let p = Point::new;
+        for closed in [false, true] {
+            for k in [2, 3, 5] {
+                let spine = PathData::single(SubPath::polyline(&[p(-1e308, 0.0), p(0.0, 0.0), p(1e308, 0.0)], closed));
+                let mut path = spine.clone();
+                assert_eq!(spread_anchors(&mut path, k), None, "closed {closed}, {k} keys");
+                assert_eq!(path, spine);
+                assert!(path.subpaths[0].anchors.iter().all(|a| a.p.x.is_finite() && a.h_in.x.is_finite() && a.h_out.x.is_finite()));
+            }
+        }
+    }
+
+    /// When a later arc length has no anchor (here one that is not finite, as when a spine's length
+    /// overflows only after earlier splits), the splits already made are dropped with it.
+    #[test]
+    fn a_failed_anchor_keeps_none_of_the_earlier_splits() {
+        let sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false);
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut split = sp.clone();
+            let lengths = SpreadLengths::new(&split, &mut |_| {});
+            assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0, bad], &mut |_| {}), None);
+            assert_eq!(split, sp);
+        }
+        let mut split = sp.clone();
+        let lengths = SpreadLengths::new(&split, &mut |_| {});
+        assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0], &mut |_| {}), Some(vec![1, 2]));
+        assert_eq!(split.anchors.len(), 4);
     }
 
     #[test]
@@ -1964,6 +4013,78 @@ mod tests {
         assert!(pair.at(0.5).bounds().unwrap().height() < 1e-6, "the clicked anchors pair up");
     }
 
+    /// A closed path blended to a single point keeps its closing segment in every step, whichever
+    /// key the point is and however many anchors it has.
+    #[test]
+    fn closed_path_blended_to_a_point_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let point = |count: usize| PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 20.0)); count], false));
+        let step = |a: &PathData, b: &PathData, t: f64| {
+            let p = lerp_path(a, b, t);
+            assert_eq!(p.subpaths.len(), 1, "one subpath at {t}");
+            (p.subpaths[0].closed, p.subpaths[0].segment_count())
+        };
+        // The point as the second key: the steps nearer it were open, one segment short.
+        assert_eq!(step(&circle, &point(1), 0.75), (true, n), "a one-anchor point as key b");
+        // The point as the first key: the steps nearer it.
+        assert_eq!(step(&point(1), &circle, 0.25), (true, n), "a one-anchor point as key a");
+        // A zero-length two-anchor path counts as a point too.
+        assert_eq!(step(&circle, &point(2), 0.75), (true, n), "a zero-length two-anchor key");
+        // An open line blended to a point stays open.
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0)], false));
+        assert_eq!(step(&line, &point(1), 0.75), (false, 1), "an open line keeps its open steps");
+    }
+
+    /// A point whose open path holds handles that draw nothing still counts as a point, and those
+    /// handles do not bend the closing segment.
+    #[test]
+    fn closed_path_blended_to_a_point_with_unused_handles_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let at = Point::new(100.0, 20.0);
+        let stray = Anchor { p: at, h_in: Point::new(130.0, 60.0), h_out: Point::new(70.0, -20.0), kind: Anchor::corner(at).kind };
+        let handles = PathData::single(SubPath::new(vec![stray], false));
+        let end = lerp_path(&circle, &handles, 1.0);
+        assert_eq!(end.subpaths.len(), 1);
+        assert_eq!((end.subpaths[0].closed, end.subpaths[0].segment_count()), (true, n), "the unused handles leave it a point");
+        assert!(end.bounds().is_none_or(|r| r.width() < 1e-9 && r.height() < 1e-9), "the last step draws only the point");
+    }
+
+    /// A point whose anchors land a rounding error apart once split still counts as a point.
+    #[test]
+    fn closed_path_blended_to_a_point_split_with_a_rounding_error_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let small = Point::new(0.3, 0.3);
+        let pair = PathData::single(SubPath::new(vec![Anchor::corner(small); 2], false));
+        let step = lerp_path(&circle, &pair, 0.75);
+        assert_eq!(step.subpaths.len(), 1);
+        assert_eq!((step.subpaths[0].closed, step.subpaths[0].segment_count()), (true, n), "a point split with a rounding error");
+    }
+
+    /// A closed one-anchor path has no segments, so its handles draw nothing and it counts as a
+    /// point: blended to a closed path it draws only the point, and blended to another point no
+    /// step grows a curve out of its handles.
+    #[test]
+    fn closed_one_anchor_path_with_handles_blends_as_a_point() {
+        let at = Point::ZERO;
+        let stray = Anchor { p: at, h_in: Point::new(0.0, 100.0), h_out: Point::new(-50.0, 30.0), kind: Anchor::corner(at).kind };
+        let singleton = PathData::single(SubPath::new(vec![stray], true));
+        let is_point = |p: &PathData| p.bounds().is_none_or(|r| r.width() < 1e-9 && r.height() < 1e-9);
+        let circle = shapes::ellipse(Rect::new(200.0, 0.0, 240.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let end = lerp_path(&circle, &singleton, 1.0);
+        assert_eq!(end.subpaths.len(), 1);
+        assert_eq!((end.subpaths[0].closed, end.subpaths[0].segment_count()), (true, n), "the closed singleton counts as a point");
+        assert!(is_point(&end), "the last step draws only the point: {:?}", end.bounds());
+        let other = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 0.0)); 2], false));
+        for t in [0.25, 0.75] {
+            let step = lerp_path(&singleton, &other, t);
+            assert!(is_point(&step), "the step at {t} draws only a point: {:?}", step.bounds());
+        }
+    }
+
     /// A blend between two gradients that repeat steps the count; one between a gradient that
     /// pads and one that repeats switches halfway, as the method does.
     #[test]
@@ -2001,10 +4122,13 @@ mod tests {
             Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops, ..Gradient::default() })))
         };
         let Paint::Gradient(m) = lerp_paint(&spot_gradient(0.2), &spot_gradient(1.0), 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot") && (s.tint - 0.6).abs() < 1e-6), "{:?}", m.gradient.stops);
         let Paint::Gradient(m) = lerp_paint(&tinted(0.2), &spot_gradient(1.0), 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot") && (s.tint - 0.6).abs() < 1e-6), "{:?}", m.gradient.stops);
         let Paint::Gradient(m) = lerp_paint(&Paint::solid(Color::BLACK), &spot_gradient(1.0), 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none()), "{:?}", m.gradient.stops);
     }
 
@@ -2031,6 +4155,121 @@ mod tests {
         let mixed = paint(vec![spot(0.0, 1.0), plain, spot(1.0, 1.0)]);
         let Paint::Gradient(m) = lerp_paint(&two, &mixed, 0.5) else { panic!() };
         assert!(m.gradient.stops.iter().any(|s| s.swatch.is_none()), "{:?}", m.gradient.stops);
+    }
+
+    /// A stop linked to the spot swatch "Spot" at `tint`, printed with process `plates`.
+    fn spot_stop(offset: f32, tint: f32, plates: Option<[f32; 4]>) -> GradientStop {
+        let mut stop = GradientStop::new(offset, Color::cmyk(1.0, 0.7, 0.0, 0.4).tinted(tint));
+        stop.swatch = Some("Spot".into());
+        stop.tint = tint;
+        stop.plates = plates;
+        stop
+    }
+
+    fn gradient_paint(stops: Vec<GradientStop>) -> Paint {
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops, ..Gradient::default() })))
+    }
+
+    fn assert_plates(got: Option<[f32; 4]>, want: [f32; 4]) {
+        let got = got.unwrap_or_else(|| panic!("plates {want:?}, not none"));
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-5), "{got:?} != {want:?}");
+    }
+
+    #[test]
+    fn blend_gradient_spot_process_plates_interpolate() {
+        let (p, q) = ([0.2, 0.4, 0.0, 0.0], [0.6, 0.0, 0.8, 1.0]);
+        let a = gradient_paint(vec![spot_stop(0.0, 0.2, Some(p)), spot_stop(1.0, 0.2, Some(p))]);
+        let b = gradient_paint(vec![spot_stop(0.0, 1.0, Some(q)), spot_stop(1.0, 1.0, Some(q))]);
+        let Paint::Gradient(m) = lerp_paint(&a, &b, 0.25) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
+        for s in &m.gradient.stops {
+            assert_eq!(s.swatch.as_deref(), Some("Spot"));
+            assert!((s.tint - 0.4).abs() < 1e-6, "{}", s.tint);
+            assert_plates(s.plates, [0.3, 0.3, 0.2, 0.25]);
+        }
+        // Without plates on either side the steps print the spot ink alone, as before.
+        let bare = |tint| gradient_paint(vec![spot_stop(0.0, tint, None), spot_stop(1.0, tint, None)]);
+        let Paint::Gradient(m) = lerp_paint(&bare(0.2), &bare(1.0), 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
+        assert!(m.gradient.stops.iter().all(|s| s.plates.is_none()), "{:?}", m.gradient.stops);
+    }
+
+    #[test]
+    fn resampled_gradient_spot_process_plates_interpolate() {
+        let (p, q, r) = ([0.0, 0.4, 0.0, 0.0], [0.6, 0.4, 0.3, 0.0], [0.2, 0.2, 0.2, 0.2]);
+        let mut first = spot_stop(0.0, 0.2, Some(p));
+        first.midpoint = 0.25;
+        let two = Gradient { stops: vec![first, spot_stop(1.0, 0.8, Some(q))], ..Gradient::default() };
+        let three =
+            Gradient { stops: vec![spot_stop(0.0, 1.0, Some(r)), spot_stop(0.5, 1.0, Some(r)), spot_stop(1.0, 1.0, Some(r))], ..Gradient::default() };
+        let Some((ra, rb)) = common_stops(&two, &three) else { panic!() };
+        let offsets: Vec<f32> = ra.stops.iter().map(|s| s.offset).collect();
+        assert_eq!(offsets, [0.0, 0.25, 0.5, 1.0]);
+        // The original stops keep their plates; between them, the midpoint at 0.25 puts 0.5 two
+        // thirds of the way along the inks.
+        assert_eq!((ra.stops[0].plates, ra.stops[3].plates), (Some(p), Some(q)));
+        assert_plates(ra.stops[1].plates, [0.3, 0.4, 0.15, 0.0]);
+        assert_plates(ra.stops[2].plates, [0.4, 0.4, 0.2, 0.0]);
+        assert!((ra.stops[2].tint - 0.6).abs() < 1e-5, "{}", ra.stops[2].tint);
+        assert!(rb.stops.iter().all(|s| s.plates == Some(r)), "{:?}", rb.stops);
+
+        let Paint::Gradient(m) = lerp_paint(&gradient_paint(two.stops), &gradient_paint(three.stops), 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 4);
+        assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot")), "{:?}", m.gradient.stops);
+        assert_plates(m.gradient.stops[2].plates, [0.3, 0.3, 0.2, 0.1]);
+    }
+
+    #[test]
+    fn blend_gradient_missing_plates_mean_zero() {
+        let p = [0.4, 0.8, 0.0, 0.2];
+        let with = gradient_paint(vec![spot_stop(0.0, 1.0, Some(p)), spot_stop(1.0, 1.0, Some(p))]);
+        let without = gradient_paint(vec![spot_stop(0.0, 1.0, None), spot_stop(1.0, 1.0, None)]);
+        let Paint::Gradient(m) = lerp_paint(&without, &with, 0.25) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
+        assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot")), "{:?}", m.gradient.stops);
+        m.gradient.stops.iter().for_each(|s| assert_plates(s.plates, [0.1, 0.2, 0.0, 0.05]));
+        // The ends keep their own plates.
+        let Paint::Gradient(m) = lerp_paint(&without, &with, 0.0) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
+        assert!(m.gradient.stops.iter().all(|s| s.plates.is_none()), "{:?}", m.gradient.stops);
+
+        // Another swatch, or an unlinked stop: process steps with no plates, as before.
+        let mut other = spot_stop(0.0, 1.0, Some(p));
+        other.swatch = Some("Other".into());
+        let other = gradient_paint(vec![other.clone(), GradientStop { offset: 1.0, ..other }]);
+        let mut plain = spot_stop(0.0, 1.0, None);
+        plain.swatch = None;
+        let plain = gradient_paint(vec![plain.clone(), GradientStop { offset: 1.0, ..plain }]);
+        for b in [&other, &plain] {
+            let Paint::Gradient(m) = lerp_paint(&with, b, 0.5) else { panic!() };
+            assert_eq!(m.gradient.stops.len(), 2);
+            assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none() && s.plates.is_none()), "{:?}", m.gradient.stops);
+        }
+    }
+
+    #[test]
+    fn blend_solid_to_spot_gradient_does_not_copy_plates() {
+        let p = [0.4, 0.8, 0.0, 0.2];
+        let gradient = gradient_paint(vec![spot_stop(0.0, 1.0, Some(p)), spot_stop(1.0, 1.0, Some(p))]);
+        let Paint::Gradient(g) = &gradient else { panic!() };
+        let linked = solid_gradient(Color::BLACK, Some("Spot"), 0.2, &g.gradient);
+        assert_eq!(linked.stops.len(), 2);
+        assert!(linked.stops.iter().all(|s| s.plates.is_none() && s.swatch.as_deref() == Some("Spot") && s.tint == 0.2), "{:?}", linked.stops);
+        let solid = Paint::Solid { color: Color::cmyk(1.0, 0.7, 0.0, 0.4).tinted(0.2), swatch: Some("Spot".into()), tint: 0.2 };
+        // The solid's end has no plates: they grow from none toward the gradient's, both ways round.
+        for (a, b, t) in [(&solid, &gradient, 0.25), (&gradient, &solid, 0.75)] {
+            let Paint::Gradient(m) = lerp_paint(a, b, t) else { panic!() };
+            assert_eq!(m.gradient.stops.len(), 2);
+            for s in &m.gradient.stops {
+                assert_eq!(s.swatch.as_deref(), Some("Spot"));
+                assert!((s.tint - 0.4).abs() < 1e-6, "{}", s.tint);
+                assert_plates(s.plates, [0.1, 0.2, 0.0, 0.05]);
+            }
+        }
+        // A process solid unlinks the steps, and they take no plates.
+        let Paint::Gradient(m) = lerp_paint(&Paint::solid(Color::BLACK), &gradient, 0.5) else { panic!() };
+        assert_eq!(m.gradient.stops.len(), 2);
+        assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none() && s.plates.is_none()), "{:?}", m.gradient.stops);
     }
 
     #[test]
@@ -2164,14 +4403,18 @@ mod tests {
         let s = stroke(&blend.at(1.0));
         assert_eq!(s.profile.as_ref().map(|p| p.at(1.0)), Some((0.0, 1.0)), "{:?}", s.profile);
         assert_eq!((s.start_arrow, s.end_arrow, s.arrow_scale), (None, Some(Arrowhead::Triangle), (100.0, 200.0)));
-        // A key whose other subpaths keep their direction keeps its one stroke as it is.
+        // Open contours turn together, including their shared stroke recording.
         let two = |x: f64| {
             let sub = |y: f64| SubPath::polyline(&[Point::new(x, y), Point::new(x + 10.0, y)], false);
             PathData::new(vec![sub(0.0), sub(20.0)])
         };
         let ramps = keyed(two(100.0), &|s| s.pressure = Some(PressureProfile { points: vec![(0.0, 1.0), (1.0, 0.0)] }));
-        let s = stroke(&Lerp::new(&keyed(two(0.0), &|_| {}), &ramps, (None, Some(1))).at(1.0));
-        assert!((pressure(&s, 0.0) - 1.0).abs() < 1e-9, "{:?}", s.pressure);
+        let step = Lerp::new(&keyed(two(0.0), &|_| {}), &ramps, (None, Some(1))).at(1.0);
+        let paths = &step.path_data().unwrap().subpaths;
+        assert_eq!(paths[0].anchors[0].p, Point::new(110.0, 0.0));
+        assert_eq!(paths[1].anchors[0].p, Point::new(110.0, 20.0));
+        let s = stroke(&step);
+        assert!(pressure(&s, 0.0).abs() < 1e-9 && (pressure(&s, 1.0) - 1.0).abs() < 1e-9, "{:?}", s.pressure);
         // A closed key started half way round starts its recordings there too, keeping the step
         // where its own start was and the whole turn its rotation makes.
         let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
@@ -2194,14 +4437,326 @@ mod tests {
             assert!((got - want).abs() < 2e-3, "at {u}: {got} for {want}: {:?}", s.profile);
         }
         let rot = |t: f64, f: f64| stroke(&blend.at(t)).rotation.as_ref().map_or(0.0, |p| p.unwrapped_at(f));
-        assert!((vectorcraft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
+        assert!((craft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
         assert!((rot(0.5, 0.499) - rot(0.5, 0.501)).abs() < 1.0, "no jump where the key started: {:?}", stroke(&blend.at(0.5)).rotation);
+    }
+
+    #[test]
+    fn a_stylus_wheel_recording_turns_with_the_gradient_and_dashes_of_its_stroke() {
+        let keyed = |path: PathData, edit: &dyn Fn(&mut StrokeLayer)| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                edit(s);
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let stroke = |n: &Node| n.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        let wheel = |s: &StrokeLayer, f: f64| s.wheel.as_ref().map_or(PressureProfile::MID, |p| p.at(f));
+        let light = |s: &StrokeLayer, u: f32| match &s.paint {
+            Paint::Gradient(g) => g.gradient.sample(u).0.to_rgb().iter().sum::<f32>(),
+            p => panic!("a gradient: {p:?}"),
+        };
+        let recorded = |s: &mut StrokeLayer| {
+            s.wheel = Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] });
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            s.gradient_mode = StrokeGradientMode::Along;
+            s.dash = Some(Dash { pattern: vec![1.0, 2.0, 3.0, 1.5], offset: 0.75, align_corners: false });
+        };
+        // An open key clicked at its last anchor: the wheel runs the other way with the gradient
+        // along it, and the dashes are read from its end.
+        let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 13.0, 0.0)], false));
+        let key = keyed(line(100.0), &recorded);
+        let s = stroke(&Lerp::new(&keyed(line(0.0), &|_| {}), &key, (None, Some(1))).at(1.0));
+        assert!((wheel(&s, 0.0) - 1.0).abs() < 1e-9 && wheel(&s, 1.0).abs() < 1e-9, "{:?}", s.wheel);
+        assert!(light(&s, 0.0) < 0.01 && light(&s, 1.0) > 2.99, "{:?}", s.paint);
+        assert_ne!(s.dash, stroke(&key).dash, "the dashes turn too");
+        // A closed key started half way round starts its wheel recording there, stepping where its
+        // own start was, as its gradient does.
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let key = keyed(square(100.0), &recorded);
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &key, (Some(0), Some(2))).at(1.0));
+        assert!((wheel(&s, 0.25) - 0.75).abs() < 1e-9 && (wheel(&s, 0.75) - 0.25).abs() < 1e-9, "{:?}", s.wheel);
+        assert!((light(&s, 0.25) - 0.75).abs() < 0.02 && (light(&s, 0.75) - 2.25).abs() < 0.02, "{:?}", s.paint);
+        // Half way through, a key without a recording counts as the wheel half way.
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &key, (Some(0), Some(2))).at(0.5));
+        assert!((wheel(&s, 0.25) - 0.625).abs() < 1e-9, "{:?}", s.wheel);
+    }
+
+    #[test]
+    fn stroke_gradients_and_dashes_turn_with_a_key_path_started_elsewhere() {
+        let keyed = |path: PathData, edit: &dyn Fn(&mut StrokeLayer)| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                edit(s);
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let stroke = |n: &Node| n.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        // How light the stroke's gradient is at `u` (0 black, 3 white).
+        let light = |s: &StrokeLayer, u: f32| match &s.paint {
+            Paint::Gradient(g) => g.gradient.sample(u).0.to_rgb().iter().sum::<f32>(),
+            p => panic!("a gradient: {p:?}"),
+        };
+        // Whether dash pattern `d` draws a dash `at` this far along its subpath.
+        let dash_at = |d: &Dash, at: f64| {
+            let p = if d.pattern.len() % 2 == 1 { d.pattern.repeat(2) } else { d.pattern.clone() };
+            let mut x = (at + d.offset).rem_euclid(p.iter().sum());
+            for (i, v) in p.iter().enumerate() {
+                if x < *v {
+                    return i % 2 == 0;
+                }
+                x -= v;
+            }
+            false
+        };
+        let graded = |mode: StrokeGradientMode| {
+            move |s: &mut StrokeLayer| {
+                s.paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+                s.gradient_mode = mode;
+                s.dash = Some(Dash { pattern: vec![1.0, 2.0, 3.0, 1.5], offset: 0.75, align_corners: false });
+            }
+        };
+        // An open key clicked at its last anchor runs the other way: a gradient along it or across
+        // it (whose sides swap) runs the other way too, and its dashes are read from its end.
+        let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 13.0, 0.0)], false));
+        let plain = keyed(line(0.0), &|_| {});
+        for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+            let key = keyed(line(100.0), &graded(mode));
+            let s = stroke(&Lerp::new(&plain, &key, (None, Some(1))).at(1.0));
+            assert!(light(&s, 0.0) < 0.01 && light(&s, 1.0) > 2.99, "{mode:?}: {:?}", s.paint);
+            let (own, d) = (stroke(&key).dash.unwrap_or_default(), s.dash.unwrap_or_default());
+            for k in 1..130 {
+                let u = k as f64 / 10.0 + 0.03;
+                assert_eq!(dash_at(&d, u), dash_at(&own, 13.0 - u), "at {u}: {d:?}");
+            }
+        }
+        // A closed key started half way round starts its gradient along it there too, stepping
+        // where its own start was, and its dashes start there.
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let key = keyed(square(100.0), &graded(StrokeGradientMode::Along));
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &key, (Some(0), Some(2))).at(1.0));
+        for (u, want) in [(0.0, 1.5), (0.25, 0.75), (0.499, 0.0), (0.501, 3.0), (0.75, 2.25), (1.0, 1.5)] {
+            assert!((light(&s, u) - want).abs() < 0.02, "at {u}: {} for {want}: {:?}", light(&s, u), s.paint);
+        }
+        let (own, d) = (stroke(&key).dash.unwrap_or_default(), s.dash.unwrap_or_default());
+        for k in 1..200 {
+            let u = k as f64 / 10.0 + 0.03;
+            assert_eq!(dash_at(&d, u), dash_at(&own, u + 20.0), "at {u}: {d:?}");
+        }
+        // A closed key that winds the other way runs the other way from the same anchor: its
+        // dashes are read back from the end of its own subpath, which is 40 long and not a whole
+        // number of periods.
+        let wound = |x: f64| {
+            let mut p = square(x);
+            for sp in &mut p.subpaths {
+                sp.reverse();
+            }
+            p
+        };
+        let back = keyed(wound(100.0), &graded(StrokeGradientMode::Along));
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &back, (Some(0), Some(0))).at(1.0));
+        let (own, d) = (stroke(&back).dash.unwrap_or_default(), s.dash.unwrap_or_default());
+        for k in 1..400 {
+            let u = k as f64 / 10.0 + 0.03;
+            assert_eq!(dash_at(&d, u), dash_at(&own, 40.0 - u), "at {u}: {d:?}");
+        }
+        // Stops that reflect twice read the same either way; a link to a swatch stays.
+        let reflected = keyed(line(100.0), &|s| {
+            let mut g = Gradient { spread: GradientSpread::Reflect, repeats: 2, ..Gradient::default() };
+            g.stops[1].swatch = Some("Ink".into());
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        assert_eq!(stroke(&Lerp::new(&plain, &reflected, (None, Some(1))).b).paint, stroke(&reflected).paint);
+        let linked = keyed(square(100.0), &|s| {
+            let mut g = Gradient::default();
+            g.stops[1].swatch = Some("Ink".into());
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &linked, (Some(0), Some(2))).b);
+        let links = match &s.paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().filter(|st| st.swatch.as_deref() == Some("Ink")).map(|st| st.offset).collect::<Vec<_>>(),
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert!(links.contains(&0.5), "the stop the old start ended on keeps its link: {:?}", s.paint);
+        // Each stop of a step keeps its own link.
+        let step = keyed(square(100.0), &|s| {
+            let mut g = Gradient::default();
+            let (mut before, mut after) = (GradientStop::new(0.25, Color::BLACK), GradientStop::new(0.25, Color::WHITE));
+            (before.swatch, after.swatch) = (Some("Ink".into()), Some("Paper".into()));
+            g.stops.splice(1..1, [before, after]);
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &step, (Some(0), Some(2))).b);
+        let links = match &s.paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().filter(|st| st.offset == 0.75).map(|st| st.swatch.clone()).collect::<Vec<_>>(),
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert_eq!(links, vec![Some("Ink".into()), Some("Paper".into())], "{:?}", s.paint);
+        // A step of one color between two swatches, where the turned subpath now starts: the
+        // start takes the link after the step and the end the link before it.
+        let seam_step = keyed(square(100.0), &|s| {
+            let mut g = Gradient::default();
+            let gray = Color::rgb8(128, 128, 128);
+            let (mut before, mut after) = (GradientStop::new(0.5, gray), GradientStop::new(0.5, gray));
+            (before.swatch, after.swatch) = (Some("Ink".into()), Some("Paper".into()));
+            g.stops.splice(1..1, [before, after]);
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &seam_step, (Some(0), Some(2))).b);
+        let ends = match &s.paint {
+            Paint::Gradient(g) => (g.gradient.stops.first().map(|st| st.swatch.clone()), g.gradient.stops.last().map(|st| st.swatch.clone())),
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert_eq!(ends, (Some(Some("Paper".into())), Some(Some("Ink".into()))), "{:?}", s.paint);
+        // A hue gradient that reflects keeps its links on the repeated stops.
+        let hue = keyed(square(100.0), &|s| {
+            let (mut red, mut blue) =
+                (GradientStop::new(0.0, Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), GradientStop::new(1.0, Color::Rgb { r: 0.0, g: 0.0, b: 1.0 }));
+            (red.swatch, blue.swatch) = (Some("Ink".into()), Some("Paper".into()));
+            let g = Gradient {
+                method: GradientMethod::HueClockwise,
+                spread: GradientSpread::Reflect,
+                repeats: 2,
+                ..Gradient::new(vectorcraft_color::GradientKind::Linear, vec![red, blue])
+            };
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &hue, (Some(0), Some(2))).b);
+        let linked = |name: &str| match &s.paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().filter(|st| st.swatch.as_deref() == Some(name)).map(|st| st.offset).collect::<Vec<_>>(),
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert!(linked("Paper").contains(&0.0) && linked("Paper").contains(&1.0), "{:?}", s.paint);
+        assert!(linked("Ink").contains(&0.5), "{:?}", s.paint);
+        // Two stops of one color at one place keep their own links, in reverse in a mirrored run.
+        let hue_step = keyed(square(100.0), &|s| {
+            let green = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
+            let (mut before, mut after) = (GradientStop::new(0.5, green), GradientStop::new(0.5, green));
+            (before.swatch, after.swatch) = (Some("Ink".into()), Some("Paper".into()));
+            let stops = vec![
+                GradientStop::new(0.0, Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }),
+                before,
+                after,
+                GradientStop::new(1.0, Color::Rgb { r: 0.0, g: 0.0, b: 1.0 }),
+            ];
+            let g = Gradient {
+                method: GradientMethod::HueClockwise,
+                spread: GradientSpread::Reflect,
+                repeats: 2,
+                ..Gradient::new(vectorcraft_color::GradientKind::Linear, stops)
+            };
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &hue_step, (Some(0), Some(2))).b);
+        // The links at `u` in order, a link repeated by the next stop listed once.
+        let links_at = |u: f32| match &s.paint {
+            Paint::Gradient(g) => {
+                let mut links =
+                    g.gradient.stops.iter().filter(|st| (st.offset - u).abs() < 1e-4).filter_map(|st| st.swatch.clone()).collect::<Vec<_>>();
+                links.dedup();
+                links
+            }
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert_eq!(links_at(0.25), vec!["Paper".to_string(), "Ink".to_string()], "{:?}", s.paint);
+        assert_eq!(links_at(0.75), vec!["Ink".to_string(), "Paper".to_string()], "{:?}", s.paint);
+        // Where two runs meet, each run's stops keep their own links.
+        let hue_end = keyed(square(100.0), &|s| {
+            let green = Color::Rgb { r: 0.0, g: 1.0, b: 0.0 };
+            let (mut a, mut b) = (GradientStop::new(1.0, green), GradientStop::new(1.0, green));
+            (a.swatch, b.swatch) = (Some("Ink".into()), Some("Paper".into()));
+            let g = Gradient {
+                method: GradientMethod::HueClockwise,
+                spread: GradientSpread::Reflect,
+                repeats: 2,
+                ..Gradient::new(vectorcraft_color::GradientKind::Linear, vec![GradientStop::new(0.0, Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), a, b])
+            };
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&keyed(square(0.0), &|_| {}), &hue_end, (Some(0), Some(1))).b);
+        let links_at = |u: f32| match &s.paint {
+            Paint::Gradient(g) => {
+                let mut links =
+                    g.gradient.stops.iter().filter(|st| (st.offset - u).abs() < 1e-4).filter_map(|st| st.swatch.clone()).collect::<Vec<_>>();
+                links.dedup();
+                links
+            }
+            p => panic!("a gradient: {p:?}"),
+        };
+        assert_eq!(links_at(0.25), vec!["Ink".to_string(), "Paper".to_string(), "Ink".to_string()], "{:?}", s.paint);
+        // Blended with a gradient of other stops, the steps keep that step.
+        let three = keyed(square(0.0), &|s| {
+            let mut g = Gradient::default();
+            g.stops.insert(1, GradientStop::new(0.5, Color::BLACK));
+            s.paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let s = stroke(&Lerp::new(&three, &key, (Some(0), Some(2))).at(0.75));
+        assert!(light(&s, 0.501) - light(&s, 0.499) > 1.5, "{:?}", s.paint);
+        // Subpaths whose lengths call for different dash offsets keep the offset.
+        let rings = |x: f64, turn: usize| {
+            let mut inner = shapes::rectangle(Rect::new(x, 20.0, x + 7.0, 27.0)).subpaths.remove(0);
+            inner.anchors.rotate_left(turn);
+            PathData::new(vec![square(x).subpaths.remove(0), inner])
+        };
+        let key = keyed(rings(100.0, 2), &graded(StrokeGradientMode::Along));
+        let blend = Lerp::new(&keyed(rings(0.0, 0), &|_| {}), &key, (Some(0), Some(2)));
+        let turned = match &blend.shape {
+            Shape::Path { pair, .. } => pair.orient.1,
+            _ => panic!("a path blend"),
+        };
+        assert!((turned.seam() - 0.5).abs() < 1e-9, "both rings turn half way round: {turned:?}");
+        let s = stroke(&blend.at(1.0));
+        assert_eq!(s.dash.map(|d| d.offset), Some(0.75));
+    }
+
+    #[test]
+    fn gradients_of_other_stop_counts_keep_their_steps() {
+        let red = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+        let stepped = Gradient::new(
+            vectorcraft_color::GradientKind::Linear,
+            vec![
+                GradientStop::new(0.0, Color::WHITE),
+                GradientStop::new(0.5, Color::BLACK),
+                GradientStop::new(0.5, Color::WHITE),
+                GradientStop::new(0.50015, red),
+                GradientStop::new(1.0, Color::BLACK),
+            ],
+        );
+        let (a, b) = common_stops(&stepped, &Gradient::default()).unwrap_or_else(|| panic!("one kind"));
+        let at = |g: &Gradient| g.stops.iter().map(|s| (s.offset, s.color)).collect::<Vec<_>>();
+        assert_eq!(at(&a), vec![(0.0, Color::WHITE), (0.5, Color::BLACK), (0.5, Color::WHITE), (0.50015, red), (1.0, Color::BLACK)]);
+        assert_eq!(b.stops.len(), 5);
+        assert_eq!(b.stops.get(1).map(|s| s.color), b.stops.get(2).map(|s| s.color), "a gradient without the step paints one color there");
+        // A gradient with two stops close to the other's step, but no step of its own, does not step there.
+        let close = Gradient::new(
+            vectorcraft_color::GradientKind::Linear,
+            vec![
+                GradientStop::new(0.0, Color::WHITE),
+                GradientStop::new(0.5, Color::BLACK),
+                GradientStop::new(0.50005, red),
+                GradientStop::new(1.0, Color::BLACK),
+            ],
+        );
+        let (_, b) = common_stops(&stepped, &close).unwrap_or_else(|| panic!("one kind"));
+        assert_eq!(b.stops.get(1).map(|s| s.color), Some(Color::BLACK));
+        assert_eq!(b.stops.get(2).map(|s| s.color), Some(Color::BLACK), "{:?}", b.stops);
     }
 
     #[test]
     fn odd_dash_blends_to_solid_with_closed_gaps() {
         let d = lerp_dash(Some(&Dash { pattern: vec![2.0, 3.0, 4.0], ..Default::default() }), None, 1.0).unwrap();
-        assert!(d.pattern.iter().skip(1).step_by(2).all(|g| *g == 0.0), "{:?}", d.pattern);
+        // Doubled to dash, gap, dash, gap, dash, gap; each dash takes the gap after it.
+        assert_eq!(d.pattern, [5.0, 0.0, 6.0, 0.0, 7.0, 0.0]);
     }
 
     #[test]
@@ -2212,7 +4767,8 @@ mod tests {
         let mid = lerp_node(&a, &b, 0.4);
         let mut ids = vec![];
         mid.walk(&mut |n| ids.push(n.id));
-        assert!(ids.iter().all(|i| *i == NodeId(0)), "{ids:?}");
+        // The step and its two members, all of them new.
+        assert_eq!(ids, [NodeId(0); 3]);
     }
 
     /// A blend of `a` and `b` spaced by `spacing`.
@@ -2513,5 +5069,47 @@ mod tests {
         let outer = blend_of(inner(0.0), inner(500.0), BlendSpacing::Steps(200));
         let (keys, spec) = blend_parts(&outer).unwrap();
         assert_eq!(blend_steps(keys, spec), vec![99]);
+    }
+
+    /// A count is settled when moving the lengths by 0.01 pt and the colors by 0.001 can't change
+    /// it: Specified Steps always; Specified Distance unless the spine's length is a half step from
+    /// where its count changes; Smooth Color unless the colors differ by too little to count, the
+    /// color difference or the keys' reach sits where its count changes, or keys of the same color
+    /// are at most four times 0.01 pt wide.
+    #[test]
+    fn steps_settle_unless_rounding_can_change_their_count() {
+        let (length, color) = (0.01, 0.001);
+        let settled = |a: Node, b: Node, spacing: BlendSpacing| {
+            let spec = BlendSpec { spacing, ..Default::default() };
+            blend_steps_settled(&[Arc::new(a), Arc::new(b)], &spec, length, color)
+        };
+        let filled = |x: f64, size: f64, c: Color| smooth_key((x, 0.0), (size, size), Paint::solid(c), Paint::None, 0.0);
+        let gray = |x: f64| filled(x, 10.0, Color::rgb(0.5, 0.5, 0.5));
+
+        // The keys' centers are 100 pt apart: 100 / 25 is 4, and 100 / (100 / 3.5) is 3.5.
+        assert!(settled(gray(0.0), gray(100.0), BlendSpacing::Steps(3)));
+        assert!(settled(gray(0.0), gray(100.0), BlendSpacing::Distance(25.0)));
+        assert!(!settled(gray(0.0), gray(100.0), BlendSpacing::Distance(100.0 / 3.5)));
+
+        // Smooth Color between colors that differ: by a 2,000th of a step, by 51 steps of 255
+        // (settled) and by 51.5 (where the count changes).
+        let red = |x: f64, r: f32| filled(x, 10.0, Color::rgb(r, 0.0, 0.0));
+        assert!(!settled(red(0.0, 0.0), red(100.0, 0.0005), BlendSpacing::SmoothColor));
+        assert!(settled(red(0.0, 0.0), red(100.0, 51.0 / 255.0), BlendSpacing::SmoothColor));
+        assert!(!settled(red(0.0, 0.0), red(100.0, 51.5 / 255.0), BlendSpacing::SmoothColor));
+        // Black to white is counted by the keys' reach, eight steps a point: 10 pt is settled,
+        // 10.0625 pt (80.5 steps) is not.
+        let near = |size: f64| settled(filled(0.0, size, Color::BLACK), filled(5.0, size, Color::WHITE), BlendSpacing::SmoothColor);
+        assert!(near(10.0));
+        assert!(!near(10.0625));
+        // Keys without bounds are counted by their colors alone.
+        let bare = |r: f32| Node::path(NodeId(1), PathData::default(), Appearance::basic(Paint::solid(Color::rgb(r, 0.0, 0.0)), Paint::None, 0.0));
+        assert!(settled(bare(0.0), bare(51.0 / 255.0), BlendSpacing::SmoothColor));
+        assert!(!settled(bare(0.0), bare(51.5 / 255.0), BlendSpacing::SmoothColor));
+        // Keys of the same color are counted by distance in key sizes; keys 0.04 pt wide or less
+        // are never settled.
+        assert!(settled(gray(0.0), gray(100.0), BlendSpacing::SmoothColor));
+        assert!(!settled(filled(0.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
+        assert!(settled(filled(0.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
     }
 }

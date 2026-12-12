@@ -3,10 +3,10 @@
 //! pattern fills into their tiles inside a clip group, and Create Gradient Mesh taking a gradient
 //! fill's colours.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -80,7 +80,7 @@ fn fill_color(n: &Node) -> Color {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// The mean difference of the colour channels of two renders.
@@ -257,6 +257,231 @@ fn shadows_under_a_groups_or_an_objects_transform_expand_appearance_as_the_canva
     }
 }
 
+/// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
+/// scaled with it, and Expand Appearance keeps those shadows: the square (20..40) has its shadow
+/// 20 pt to its right, and its copy scaled 200 % and moved 80 pt down (10..50 across, 90..130
+/// down) has its own 40 pt to its right.
+#[test]
+fn each_copys_shadow_expands_as_the_canvas_draws_it() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}}));
+    let before = render(&s);
+    assert_eq!(before.pixel(70, 110), [0, 255, 0, 255], "the copy's shadow");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
+/// Each copy of a fill's own Transform effect, and each copy of its object's Transform effect,
+/// draws the fill's drop shadow under itself, scaled with it, and Expand Appearance keeps those
+/// shadows: the copy (10..50 across, 90..130 down) has its own shadow 40 pt to its right.
+#[test]
+fn each_copys_fill_shadow_expands_as_the_canvas_draws_it() {
+    let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let copies = json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1});
+    for own in [true, false] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": 0}));
+        let item = if own { json!(0) } else { json!(null) };
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "item": item}));
+        let before = render(&s);
+        assert_eq!(before.pixel(80, 110), [0, 255, 0, 255], "own {own}: the copy's shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 64);
+        assert_eq!(diff, 0, "own {own}: {diff} pixels differ");
+    }
+}
+
+/// Each copy of a group's Transform effect draws the drop shadow listed before the effect under
+/// itself, of both its squares together and scaled with it, and Expand Appearance keeps those
+/// shadows: the squares (20..40 together) have their shadow 20 pt to their right, and their copy
+/// scaled 200 % and moved 80 pt down (10..50 across, 90..130 down) has its own 40 pt to its right.
+/// A copy moved 30 pt right (50..70) lies under the squares' shadow (40..60), which still paints
+/// over it once expanded. The expanded art has no effects left, and each object in it an id of its
+/// own.
+#[test]
+fn each_copys_shadow_on_a_group_expands_as_the_canvas_draws_it() {
+    let cases = [
+        (json!({"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}), (80, 110), "the copy's shadow"),
+        (json!({"moveH": 30, "copies": 1}), (55, 30), "the squares' shadow over the copy"),
+    ];
+    for (params, (x, y), what) in cases {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 30] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 10, "height": 20}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        run(&mut s, "object.group", json!({}));
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": params}));
+        let before = render(&s);
+        assert_eq!(before.pixel(x, y), [0, 255, 0, 255], "{params}: {what}");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let after = render(&s);
+        let diff = differing(&before, &after, 64);
+        assert_eq!(diff, 0, "{params}: {diff} pixels differ");
+        let doc = &s.doc().unwrap().doc;
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "{params}: each object has an id of its own");
+        assert_eq!(effects, 0, "{params}: no effects are left");
+    }
+}
+
+/// A member's random Transform effect takes its seed from the member's id, and the canvas draws
+/// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
+/// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so
+/// the copies, 60 pt apart, still draw alike.
+#[test]
+fn each_copys_random_member_expands_as_the_canvas_draws_it() {
+    let mut s = session();
+    let mut ids = vec![];
+    for x in [20, 50] {
+        ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+    }
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    ids[0] = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 16, "moveV": 16, "random": true}}));
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let g = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [g]}));
+    run(&mut s, "appearance.addStroke", json!({}));
+    assert!(node(&s, NodeId(g)).appearance.items.iter().any(|i| i.visible()), "the group has a stroke of its own");
+    let shadow = json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 60, "copies": 2}}));
+    // The pixels of each copy's 60 pt band that differ from the first copy's by more than 64.
+    let unlike = |r: &vectorcraft_render::Rendered| {
+        let px = |x: usize, y: usize| {
+            let i = (y * r.width as usize + x) * 4;
+            r.pixels.get(i..i + 4).map(<[u8]>::to_vec).unwrap_or_default()
+        };
+        let mut n = 0;
+        for k in [60, 120] {
+            for y in 0..60 {
+                for x in 0..r.width as usize {
+                    n += usize::from(px(x, y).iter().zip(px(x, y + k)).any(|(a, b)| a.abs_diff(b) > 64));
+                }
+            }
+        }
+        n
+    };
+    let before = render(&s);
+    assert_eq!(unlike(&before), 0, "the canvas draws the copies alike");
+    let art = vectorcraft_render::effects::evaluate_container(Some(&s.doc().unwrap().doc), &node(&s, NodeId(g))).unwrap();
+    let mut live = 0;
+    art.walk(&mut |n| live += n.appearance.effects.iter().filter(|e| e.id == "distort.transform").count());
+    assert_eq!(live, 3, "each copy's instance keeps its random effect live");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    assert_eq!(unlike(&after), 0, "the expanded copies draw alike");
+    assert!(differing(&before, &after, 64) < 200, "the copies stay where they are drawn");
+}
+
+/// A member's own Offset Path applies before the copying Transform effect of its group, which has
+/// a stroke of its own, whether or not a shadow is listed before that Transform effect: the copy
+/// scaled 200 % draws the offset square scaled, with or without a shadow at 0 % opacity.
+#[test]
+fn a_members_offset_path_applies_before_its_painted_groups_copies() {
+    let draw = |shadow: bool| {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 40] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 10, "height": 10}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 5}}));
+        run(&mut s, "select.set", json!({"ids": ids}));
+        let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "appearance.addStroke", json!({}));
+        if shadow {
+            let fx = json!({"x": 10, "y": 0, "blur": 0, "opacity": 0, "mode": "normal", "color": "#00ff00"});
+            run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": fx}));
+        }
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1}}));
+        let n = node(&s, g);
+        assert_eq!(vectorcraft_render::effects::outer_effects(&n).len() < n.appearance.effects.len(), shadow, "each copy carries the shadow");
+        render(&s)
+    };
+    let diff = differing(&draw(false), &draw(true), 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
+/// Each copy of type's Transform effect draws the drop shadow listed before the effect under
+/// itself, scaled with it, and Expand Appearance keeps those shadows: the type's copy, scaled 200 %
+/// and moved 80 pt down, has its shadow 40 pt to the right of its letters rather than the type's
+/// own 20 pt.
+#[test]
+fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 60, "text": "I", "size": 40}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200, "moveV": 80, "copies": 1}}));
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let before = render(&s);
+    assert!((0..100u32).any(|y| (0..200u32).any(|x| before.pixel(x, y) == [255, 0, 0, 255])), "the type draws in red");
+    // The rightmost red pixel of the copy, below the type, and 38 pt right of it the copy's shadow.
+    let red =
+        (100..200u32).flat_map(|y| (0..200u32).map(move |x| (x, y))).filter(|&(x, y)| before.pixel(x, y) == [255, 0, 0, 255]).max_by_key(|p| p.0);
+    let (x, y) = red.expect("the copy");
+    assert_eq!(before.pixel(x + 38, y), [0, 255, 0, 255], "the copy's shadow, 40 pt to the right of ({x}, {y})");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
+/// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on
+/// the canvas: the 100 pt square offset to 120 pt and scaled by half expands 60 pt wide.
+#[test]
+fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+    run(&mut s, "object.group", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let after = render(&s);
+    let diff = differing(&before, &after, 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+    let doc = &s.doc().unwrap().doc;
+    let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "{w}");
+}
+
 #[test]
 fn a_placed_gradient_moved_by_a_warp_expands_as_the_canvas_draws_it() {
     // The object's own effect, and the fill's (the first appearance item).
@@ -403,7 +628,7 @@ fn a_conic_gradient_becomes_wedges_or_a_mesh_that_paint_it() {
     let (_, wedges) = clip_parts(&g);
     assert_eq!(wedges.len(), 180);
     let first = wedges[0].path_data().unwrap().subpaths[0].anchors[0].p;
-    assert!(first.distance(vectorcraft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
+    assert!(first.distance(craft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
     assert!(mean_diff(&before, &after) < 2.0, "{}", mean_diff(&before, &after));
@@ -447,7 +672,7 @@ fn a_mirrored_or_flat_conic_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -478,7 +703,7 @@ fn a_diamond_gradient_becomes_nested_squares_or_a_mesh_that_paint_it() {
     let corners = |n: &Node| n.path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>();
     let (outer, inner) = (corners(squares[0]), corners(squares[119]));
     assert_eq!((outer.len(), inner.len()), (4, 4));
-    let reach = |pts: &[vectorcraft_geom::Point]| pts.iter().map(|p| p.distance(vectorcraft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
+    let reach = |pts: &[craft_geom::Point]| pts.iter().map(|p| p.distance(craft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
     assert!(reach(&outer) > reach(&inner) * 100.0, "largest first: {outer:?} then {inner:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
@@ -518,7 +743,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -607,6 +832,375 @@ fn a_spread_gradient_with_more_runs_than_written_stays_a_gradient() {
         let mut gradients = 0;
         s.doc().unwrap().doc.walk(|n| gradients += usize::from(matches!(n.appearance.fill_paint(), Paint::Gradient(_))));
         assert_eq!(gradients, 1, "{to}");
+    }
+}
+
+/// Selected type "Hi" at 48 pt, its characters filled with a gradient that repeats 100 times along
+/// a vector `len` pt long.
+fn spread_gradient_type(s: &mut Session, len: f64) -> u64 {
+    let t = run(s, "text.create", json!({"x": 50, "y": 100, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": [t]}));
+    run(
+        s,
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "spread": "repeat", "repeats": 100, "start": [50, 100], "end": [50.0 + len, 100],
+            "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#004080"}]}}),
+    );
+    t
+}
+
+/// How many objects in the document have a gradient fill, and how many are type.
+fn gradients_and_type(s: &Session) -> (usize, usize) {
+    let (mut gradients, mut texts) = (0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        gradients += usize::from(matches!(n.appearance.fill_paint(), Paint::Gradient(_)));
+        texts += usize::from(matches!(n.kind, NodeKind::Text(_)));
+    });
+    (gradients, texts)
+}
+
+/// Type is outlined before its fills expand, and each glyph's gradient fits that glyph's own box:
+/// `object.expand.info` reports a gradient (and a fill) only when a glyph's box needs no more runs
+/// than are written, so Expand turns it into art. Both Expand Gradient To options leave the
+/// glyphs whose gradient needs more runs with their gradient, and Object still outlines the type.
+/// The query leaves the document and its history as they are.
+#[test]
+fn type_whose_gradient_needs_more_runs_than_written_reports_no_gradient() {
+    // 0.2 pt runs (100 repeats over 20 pt) across glyphs about 30 pt wide: under the limit.
+    // 0.02 pt runs (over 2 pt): far over it.
+    for (len, expands) in [(20.0, true), (2.0, false)] {
+        let mut s = session();
+        spread_gradient_type(&mut s, len);
+        let before = (s.doc().unwrap().revision, s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.layers.clone());
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((info["gradient"].clone(), info["fill"].clone(), info["object"].clone()), (json!(expands), json!(expands), json!(true)), "{len}");
+        assert!(
+            before == (s.doc().unwrap().revision, s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.layers.clone()),
+            "{len}: the query changed the document"
+        );
+        for to in [json!({}), json!({"gradient": "mesh"})] {
+            let mut s = session();
+            spread_gradient_type(&mut s, len);
+            run(&mut s, "object.expand", to.clone());
+            let (gradients, texts) = gradients_and_type(&s);
+            assert_eq!(texts, 0, "{len} {to}: outlined");
+            assert_eq!(gradients == 0, expands, "{len} {to}: {gradients} gradient fills left");
+        }
+    }
+}
+
+/// One glyph whose box needs more runs than are written does not hide another that Expand turns
+/// into art: the 200 pt "H" keeps its gradient, the 48 pt "i" expands, and the query reports it.
+#[test]
+fn type_reports_a_gradient_when_any_glyph_expands() {
+    let mut s = session();
+    let t = spread_gradient_type(&mut s, 20.0);
+    run(&mut s, "text.setRangeStyle", json!({"id": t, "start": 0, "end": 1, "size": 200}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((info["gradient"].clone(), info["fill"].clone()), (json!(true), json!(true)));
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(gradients_and_type(&s), (1, 0), "the large glyph keeps its gradient");
+}
+
+/// Type scaled unevenly outlines its characters' stroke as a filled path, so a gradient on that
+/// stroke becomes a gradient fill: the query reports it, and Expand turns it into art.
+#[test]
+fn type_reports_a_stroke_gradient_its_uneven_scale_turns_into_a_fill() {
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 50, "y": 100, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(
+        &mut s,
+        "paint.setStroke",
+        json!({"gradient": {"kind": "linear", "spread": "repeat", "repeats": 100, "start": [50, 100], "end": [70, 100],
+            "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#004080"}]}}),
+    );
+    run(&mut s, "stroke.set", json!({"weight": 4}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["gradient"], json!(false), "a live stroke's gradient is not a fill");
+    run(&mut s, "object.scale", json!({"ids": [t], "sx": 300, "sy": 100}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((info["gradient"].clone(), info["fill"].clone()), (json!(true), json!(true)));
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(gradients_and_type(&s), (0, 0), "the filled strokes' gradients became art");
+}
+
+/// The same rule for type in the art of a symbol instance that Object expands. The symbol's art
+/// is the type scaled down (its "i" about 2.5 pt wide), so its glyphs need more runs than are
+/// written with 0.002 pt runs (over a 0.2 pt vector).
+#[test]
+fn type_in_symbol_art_reports_a_gradient_only_when_it_expands() {
+    for (len, expands) in [(20.0, true), (0.2, false)] {
+        let mut s = session();
+        spread_gradient_type(&mut s, len);
+        let inst = run(&mut s, "symbol.new", json!({"name": "Hi"}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [inst]}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!(info["gradient"], json!(expands), "{len}");
+        assert_eq!((info["symbolArt"]["gradient"].clone(), info["symbolArt"]["fill"].clone()), (json!(expands), json!(expands)), "{len}: {info}");
+    }
+}
+
+/// Selected type "Hi" at 64 pt whose characters have no paint, with fills and strokes of its own:
+/// each of `items` is an `appearance.setItem` edit of a new object-level stroke when it has a
+/// `weight`, else of a new object-level fill; the first `below` of them paint below the characters.
+fn type_with_own_paint(s: &mut Session, items: &[Value], below: usize) -> NodeId {
+    let t = run(s, "text.create", json!({"x": 25, "y": 110, "text": "Hi", "size": 64}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": [t]}));
+    run(s, "paint.setFill", json!({"none": true}));
+    run(s, "paint.setStroke", json!({"none": true}));
+    for (i, item) in items.iter().enumerate() {
+        let add = if item.get("weight").is_some() { "appearance.addStroke" } else { "appearance.addFill" };
+        run(s, add, json!({"target": "object"}));
+        let mut p = item.clone();
+        p["index"] = json!(i);
+        run(s, "appearance.setItem", p);
+    }
+    run(s, "appearance.moveItem", json!({"from": "contents", "to": below}));
+    NodeId(t)
+}
+
+fn blue_stroke() -> Value {
+    json!({"color": "#0000ff", "weight": 5})
+}
+
+fn red_blue() -> Value {
+    json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})
+}
+
+/// Create Outlines draws what the type drew: a gradient fill of the type object's own, below its
+/// characters, keeps one gradient across both glyphs over the layout's box, and its stroke stays
+/// over them.
+#[test]
+fn create_outlines_draws_the_type_objects_own_paint() {
+    let mut s = session();
+    type_with_own_paint(&mut s, &[red_blue(), blue_stroke()], 1);
+    let before = render(&s);
+    run(&mut s, "type.createOutlines", json!({}));
+    let after = render(&s);
+    let n = differing(&before, &after, 24);
+    assert!(n < 40, "{n} pixels differ");
+    assert!(differing(&before, &render(&session()), 24) > 1000, "the type paints something");
+}
+
+/// Create Outlines draws what the type drew with effects of its own: a drop shadow of the whole
+/// type and a Transform effect that scales and turns it, over fills and strokes of the object's
+/// own around its Characters row.
+#[test]
+fn create_outlines_draws_the_type_objects_own_effects() {
+    let mut s = session();
+    type_with_own_paint(&mut s, &[red_blue(), blue_stroke()], 1);
+    let plain = render(&s);
+    let shadow = json!({"x": 6, "y": 6, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "item": null}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 80, "scaleV": 80, "rotate": 10}, "item": null}));
+    let before = render(&s);
+    assert!(differing(&plain, &before, 24) > 500, "the effects change what the type draws");
+    run(&mut s, "type.createOutlines", json!({}));
+    let after = render(&s);
+    let n = differing(&before, &after, 24);
+    assert!(n < 40, "{n} pixels differ");
+}
+
+/// A Warp effect of the type object's own bends one gradient across the whole type on the canvas,
+/// and the group Create Outlines makes keeps it across the whole outline rather than one per
+/// glyph, so the outlines draw what the type drew.
+#[test]
+fn create_outlines_keeps_a_warped_character_gradient_across_the_type() {
+    let mut s = session();
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 110, "text": "HIH", "size": 60}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let down = json!({"kind": "linear", "angle": 90, "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    run(&mut s, "paint.setFill", json!({"gradient": down}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "warp.arc", "params": {"bend": 50}, "item": null}));
+    let before = render(&s);
+    run(&mut s, "type.createOutlines", json!({}));
+    let after = render(&s);
+    let n = differing(&before, &after, 24);
+    assert!(n < 40, "{n} pixels differ");
+}
+
+/// Selected type "HIH" at 40 pt with ruby, underlined and struck through, its characters filled
+/// with `fill` (a `paint.setFill` param) and stroked 2 pt wide, then scaled to 150% and rotated 20
+/// degrees (the stroke keeps its 2 pt, which is 4/3 pt in text space).
+fn transformed_gradient_type(s: &mut Session, fill: Value) -> NodeId {
+    let t = run(s, "text.create", json!({"x": 30, "y": 110, "text": "HIH", "size": 40}))["id"].as_u64().unwrap();
+    run(s, "select.set", json!({"ids": [t]}));
+    run(s, "type.ruby", json!({"text": "ab"}));
+    run(s, "text.setFormat", json!({"ids": [t], "underline": true, "strikethrough": true}));
+    run(s, "paint.setFill", fill);
+    run(s, "paint.setStroke", json!({"color": "#008000"}));
+    run(s, "stroke.set", json!({"weight": 2}));
+    run(s, "object.scale", json!({"ids": [t], "sx": 150, "sy": 150}));
+    run(s, "object.rotate", json!({"ids": [t], "angle": 20}));
+    NodeId(t)
+}
+
+/// Create Outlines draws what the type drew: a gradient on the characters that has no vector of
+/// its own keeps one gradient across every glyph, ruby glyph and bar, fitted to the layout's box,
+/// and one with a vector keeps it where it was, both with the type's scale and rotation. The
+/// characters' stroke keeps the weight it was drawn at.
+#[test]
+fn create_outlines_keeps_a_character_gradient_across_the_type() {
+    let placed = json!({"gradient": {"kind": "linear", "start": [40, 100], "end": [110, 100],
+        "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}});
+    for fill in [red_blue(), placed] {
+        let mut s = session();
+        let t = transformed_gradient_type(&mut s, fill.clone());
+        let NodeKind::Text(text) = &node(&s, t).kind else { panic!("not type") };
+        assert!(!text.ruby.is_empty() && text.runs.iter().all(|r| r.style.underline && r.style.strikethrough), "{fill}");
+        // The characters' stroke is kept in text space and drawn scaled by the type's transform.
+        let weight = text.runs[0].style.stroke_layer().width;
+        let drawn = weight * vectorcraft_doc::Scaling::factor(text.xf).unwrap_or(1.0);
+        assert!((drawn - weight).abs() > 0.1, "the type's transform scales: {weight} {drawn}");
+        let before = render(&s);
+        let g = run(&mut s, "type.createOutlines", json!({}))["ids"][0].as_u64().unwrap();
+        let after = render(&s);
+        let n = differing(&before, &after, 24);
+        assert!(n < 60, "{fill}: {n} pixels differ");
+        assert!(differing(&before, &render(&session()), 24) > 1000, "the type paints something");
+        // Every glyph, ruby glyph and bar takes the same gradient, placed, and the stroke at the
+        // weight it was drawn at.
+        let mut gradients = vec![];
+        let mut widths = vec![];
+        node(&s, NodeId(g)).walk(&mut |c: &Node| {
+            if let Paint::Gradient(gr) = c.appearance.fill_paint() {
+                gradients.push(gr.clone());
+            }
+            widths.extend(c.appearance.stroke().map(|st| st.width));
+        });
+        assert!(gradients.len() >= 6, "{fill}: three glyphs, ruby and two bars: {}", gradients.len());
+        assert!(gradients.iter().all(|gr| gr.is_placed() && *gr == gradients[0]), "{fill}: {gradients:?}");
+        assert!(widths.len() == gradients.len() && widths.iter().all(|w| (w - drawn).abs() < 1e-9), "{fill}: {drawn} {widths:?}");
+    }
+}
+
+/// Expand outlines the type before its fills expand, so a gradient on its characters that has no
+/// vector of its own expands across the whole type, as the canvas draws it, and the query reports
+/// it.
+#[test]
+fn expand_keeps_a_character_gradient_across_the_type() {
+    let mut s = session();
+    transformed_gradient_type(&mut s, red_blue());
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((info["gradient"].clone(), info["fill"].clone(), info["object"].clone()), (json!(true), json!(true), json!(true)), "{info}");
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({}));
+    let after = render(&s);
+    assert_eq!(gradients_and_type(&s), (0, 0), "outlined and expanded");
+    let d = mean_diff(&before, &after);
+    assert!(d < 0.5, "{d}");
+}
+
+/// `object.expand.info` reports the type object's own stroke, pattern fill and gradient fill, which
+/// Object turns into paths of its whole outline: a gradient only when that outline's box needs no
+/// more runs than are written.
+#[test]
+fn type_objects_own_stroke_pattern_and_gradient_are_reported() {
+    let mut s = session();
+    type_with_own_paint(&mut s, &[blue_stroke()], 0);
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((info["object"].clone(), info["stroke"].clone(), info["fill"].clone()), (json!(true), json!(true), json!(false)), "{info}");
+
+    let mut s = session();
+    pattern_rect(&mut s, Rect::new(150.0, 150.0, 190.0, 190.0), false);
+    let t = type_with_own_paint(&mut s, &[json!({"swatch": "Dots"})], 0);
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((info["fill"].clone(), info["gradient"].clone(), info["stroke"].clone()), (json!(true), json!(false), json!(false)), "{info}");
+
+    // 0.4 pt runs across about 80 pt: under the limit; 0.02 pt runs: far over it.
+    for (len, expands) in [(40.0, true), (2.0, false)] {
+        let mut s = session();
+        let gradient = json!({"gradient": {"kind": "linear", "spread": "repeat", "repeats": 100, "start": [25, 100], "end": [25.0 + len, 100],
+            "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#004080"}]}});
+        type_with_own_paint(&mut s, &[gradient], 0);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((info["gradient"].clone(), info["fill"].clone()), (json!(expands), json!(expands)), "{len}: {info}");
+        run(&mut s, "object.expand", json!({}));
+        let (gradients, texts) = gradients_and_type(&s);
+        assert_eq!(texts, 0, "{len}: outlined");
+        assert_eq!(gradients == 0, expands, "{len}: {gradients} gradient fills left");
+    }
+}
+
+/// Type with only spaces has no outline for its own stroke or pattern fill to go on, so
+/// `object.expand.info` reports neither.
+#[test]
+fn type_without_an_outline_reports_no_own_stroke_or_fill() {
+    let mut s = session();
+    pattern_rect(&mut s, Rect::new(150.0, 150.0, 190.0, 190.0), false);
+    let t = run(&mut s, "text.create", json!({"x": 25, "y": 110, "text": "   ", "size": 64}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    for (i, item) in [json!({"swatch": "Dots"}), blue_stroke()].into_iter().enumerate() {
+        let add = if item.get("weight").is_some() { "appearance.addStroke" } else { "appearance.addFill" };
+        run(&mut s, add, json!({"target": "object"}));
+        let mut p = item;
+        p["index"] = json!(i);
+        run(&mut s, "appearance.setItem", p);
+    }
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(
+        (info["object"].clone(), info["stroke"].clone(), info["fill"].clone(), info["gradient"].clone()),
+        (json!(true), json!(false), json!(false), json!(false)),
+        "{info}"
+    );
+}
+
+/// How many objects in the document have a visible stroke with paint and weight.
+fn painted_strokes(s: &Session) -> usize {
+    let mut n = 0;
+    s.doc().unwrap().doc.walk(|c| {
+        n += usize::from(
+            c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0)),
+        );
+    });
+    n
+}
+
+/// A visible stroke under a topmost stroke with no paint still has something for Stroke to
+/// outline, on type's own appearance and on a path: `object.expand.info` reports it, and Expand
+/// outlines it.
+#[test]
+fn a_stroke_under_an_unpainted_stroke_is_reported_and_outlined() {
+    let mut s = session();
+    type_with_own_paint(&mut s, &[blue_stroke(), json!({"none": true, "weight": 1})], 0);
+    let mut r = session();
+    run(&mut r, "shape.rectangle", json!({"x": 40, "y": 40, "width": 100, "height": 80}));
+    run(&mut r, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut r, "stroke.set", json!({"weight": 4}));
+    run(&mut r, "appearance.addStroke", json!({"target": "object"}));
+    let top = node(&r, selected(&r).id).appearance.items.len() - 1;
+    run(&mut r, "appearance.setItem", json!({"index": top, "none": true}));
+    for (what, s) in [("type", &mut s), ("path", &mut r)] {
+        let info = run(s, "object.expand.info", json!({}));
+        assert_eq!(info["stroke"], json!(true), "{what}: {info}");
+        run(s, "object.expand", json!({}));
+        assert_eq!(painted_strokes(s), 0, "{what}: the stroke is outlined");
+    }
+}
+
+/// Expand keeps the type object's own stroke and gradient fill through Object: Stroke outlines the
+/// stroke and Fill expands the gradient, and with those options off they stay live on the path of
+/// the whole outline. The picture stays the same either way.
+#[test]
+fn expand_keeps_the_type_objects_own_paint() {
+    for (opts, live) in [(json!({}), false), (json!({"fill": false, "stroke": false}), true)] {
+        let mut s = session();
+        type_with_own_paint(&mut s, &[red_blue(), blue_stroke()], 1);
+        let before = render(&s);
+        run(&mut s, "object.expand", opts.clone());
+        let after = render(&s);
+        assert!(mean_diff(&before, &after) < 2.0, "{opts}: {}", mean_diff(&before, &after));
+        let (gradients, texts) = gradients_and_type(&s);
+        assert_eq!(texts, 0, "{opts}: outlined");
+        assert_eq!(gradients == 1, live, "{opts}: {gradients} gradient fills");
+        let mut strokes = 0;
+        s.doc().unwrap().doc.walk(|n| strokes += usize::from(!n.appearance.stroke_paint().is_none()));
+        assert_eq!(strokes == 1, live, "{opts}: {strokes} strokes");
     }
 }
 
@@ -966,6 +1560,28 @@ fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
 }
 
 #[test]
+fn a_path_set_to_random_by_its_own_brush_options_draws_every_tile_alike() {
+    // The brush scatters at fixed values; the tile path's own settings (Options of Selected
+    // Object) make it scatter at random, so the expanded tiles must still match the canvas.
+    let mut s = session();
+    let tile = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 12, "height": 12}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "brush.apply", json!({"name": "Confetti"}));
+    run(&mut s, "brush.options", json!({"name": "Confetti", "params": {"modes": ["fixed", "fixed", "fixed", "fixed"]}}));
+    run(&mut s, "brush.objectOptions", json!({"ids": [tile], "params": {"modes": ["random", "random", "random", "random"]}}));
+    run(&mut s, "object.pattern.make", json!({"ids": [tile], "name": "Confetti", "width": 60, "height": 60, "edit": false}));
+    run(&mut s, "select.set", json!({"ids": [tile]}));
+    run(&mut s, "edit.clear", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Confetti"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let before = render(&s);
+    expand_to_tiles(&mut s);
+    assert_eq!(differing(&before, &render(&s), 64), 0, "every tile as on the canvas");
+}
+
+#[test]
 fn roughen_in_the_tile_art_of_a_scaled_pattern_keeps_its_detail() {
     // Roughen's detail is per inch: the canvas roughens the 10 pt square and scales the tile, so
     // the expanded square has as many points as the canvas draws, not twice as many.
@@ -1208,13 +1824,14 @@ fn an_expanded_pattern_fill_keeps_its_transparency_and_the_stroke_on_top() {
 #[test]
 fn a_gradient_that_cannot_be_expanded_leaves_the_object_as_it_was() {
     // A freeform gradient on a path of one anchor has no outline to shape a mesh to.
-    let mut s = session();
-    let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
-    run(&mut s, "select.set", json!({"ids": [id.0]}));
-    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}}));
-    let before = node(&s, id);
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
-    assert_eq!(node(&s, id), before);
+    for mut s in [session(), cmyk_session()] {
+        let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}, "keepModel": true}));
+        let before = node(&s, id);
+        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+        assert_eq!(node(&s, id), before);
+    }
 }
 
 #[test]
@@ -1248,6 +1865,25 @@ fn create_gradient_mesh_keeps_the_inks_of_freeform_points() {
     let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
     for p in &m.points {
         assert!(close_inks(inks(p.color), [0.5, 0.2, 0.0, 0.1]), "{:?}", p.color);
+    }
+}
+
+/// In a CMYK document, Create Gradient Mesh mixes freeform points in different models as inks, as
+/// the canvas draws them: cyan and a Gray (black ink) give mesh points of cyan and black ink only,
+/// with both inks in the middle.
+#[test]
+fn create_gradient_mesh_mixes_points_in_different_models_as_inks() {
+    let mut s = cmyk_session();
+    let (cyan, gray) = (json!({"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}), json!({"gray": 0.5}));
+    let id = freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
+    run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2}));
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
+    assert!(!m.points.is_empty());
+    let mixed = m.points.iter().map(|p| inks(p.color)).filter(|[c, _, _, k]| *c > 0.05 && *k > 0.05).count();
+    assert!(mixed > 0, "a point between cyan and the Gray carries both inks");
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{:?}", p.color);
     }
 }
 
@@ -1312,13 +1948,209 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     for c in expanded(&mut s, 1.0) {
         assert!(close_inks(inks(c), [0.5, 0.2, 0.0, 0.1]), "{c:?}");
     }
-    // Points in different models mix in display RGB, stored in a CMYK document as CMYK.
+    // Points in different models in a CMYK document mix as inks, as the canvas draws them: cyan and
+    // a Gray (black ink) give cyan and black ink only.
     let (cyan, gray) = (ink(1.0, 0.0, 0.0, 0.0), json!({"gray": 0.5}));
     let mut s = cmyk_session();
     freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
     for c in expanded(&mut s, 2.5) {
-        inks(c);
+        let [_, m, y, _] = inks(c);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{c:?}");
     }
+}
+
+/// Shared RGB and Lab points keep their authoring model, including in a CMYK document.
+#[test]
+fn freeform_points_in_a_shared_model_expand_as_the_canvas_draws_them() {
+    let parts = |c: Color| match c {
+        Color::Rgb { r, g, b } => [r, g, b],
+        Color::Lab { l, a, b } => [l, a, b],
+        c => panic!("an RGB or Lab color expected: {c:?}"),
+    };
+    for cmyk in [false, true] {
+        for (a, b) in [(Color::rgb(0.1, 0.8, 0.9), Color::rgb(0.9, 0.2, 0.1)), (Color::lab(60.0, -30.0, -20.0), Color::lab(45.0, 50.0, 30.0))] {
+            for create in [false, true] {
+                let mut s = if cmyk { cmyk_session() } else { session() };
+                let id = gradient_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), json!({"kind": "freeform"}), false);
+                for (i, color) in [a, a, b, b].into_iter().enumerate() {
+                    run(&mut s, "paint.freeform.setPoint", json!({"index": i, "color": color, "keepModel": true, "stroke": false}));
+                }
+                let before = render(&s);
+                if create {
+                    run(&mut s, "object.mesh.create", json!({"rows": 16, "cols": 16}));
+                } else {
+                    run(&mut s, "object.expand", json!({}));
+                }
+                let result = if create { node(&s, id) } else { selected(&s) };
+                let NodeKind::Mesh(m) = &result.kind else { panic!("a mesh: {:?}", result.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    assert_eq!(p.color.model(), a.model(), "shared authoring model");
+                    for ((v, a), b) in parts(p.color).into_iter().zip(parts(a)).zip(parts(b)) {
+                        assert!(v >= a.min(b) - 1e-5 && v <= a.max(b) + 1e-5, "a mix between the sources: {:?}", p.color);
+                    }
+                }
+                let diff = mean_diff(&before, &render(&s));
+                assert!(diff < 2.5, "{a:?}, cmyk={cmyk}, create={create}: mean channel difference {diff}");
+            }
+        }
+    }
+}
+
+/// Native models and automatic-point generation are preserved in either document mode.
+#[test]
+fn freeform_sampling_keeps_native_models_and_handles_automatic_points() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let d = vectorcraft_doc::Document::new_with_mode(20.0, 10.0, mode);
+        let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+        for c in [Color::rgb(0.2, 0.6, 0.3), Color::lab(60.0, -30.0, 20.0), Color::gray(0.5), Color::cmyk(0.2, 0.4, 0.0, 0.1)] {
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+            g.set_freeform(Freeform { points: vec![FreeformPoint::new(Point::ORIGIN, c)], ..Default::default() });
+            let (got, opacity) = cmd::expand::gradient_sampler(&g, bounds, &d)(Point::new(10.0, 5.0));
+            assert_eq!(got, c, "{mode:?}, {c:?}");
+            assert_eq!(opacity, 1.0);
+        }
+        let mut unplaced = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        unplaced.set_freeform(Freeform::default());
+        let (color, opacity) = cmd::expand::gradient_sampler(&unplaced, bounds, &d)(Point::ORIGIN);
+        assert_eq!(color.model(), vectorcraft_color::cms::Model::Rgb, "automatic points keep their stops' model");
+        let [r, g, b] = color.to_rgb();
+        assert!(r.is_finite() && g.is_finite() && b.is_finite());
+        assert_eq!(opacity, 1.0, "an unplaced gradient seeds automatic points");
+    }
+}
+
+/// A CMYK document with a selected rectangle filled with a linear gradient through `stops`, RGB
+/// stops kept as RGB.
+fn cmyk_gradient(stops: Value) -> (Session, NodeId) {
+    let mut s = cmyk_session();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 140, "height": 120}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}, "keepModel": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    (s, NodeId(id))
+}
+
+fn cyan_to_rgb_red() -> Value {
+    json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
+}
+
+/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+#[test]
+fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
+    for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
+        for command in ["objects", "mesh", "create"] {
+            let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let before = render(&s);
+            match command {
+                "objects" => {
+                    run(&mut s, "object.expand", json!({"steps": 255}));
+                }
+                "mesh" => {
+                    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+                }
+                _ => {
+                    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+                }
+            }
+            let diff = mean_diff(&before, &render(&s));
+            let limit = if command == "objects" { 0.5 } else { 1.5 };
+            assert!(diff < limit, "{a}, {command}: mean channel difference {diff}");
+            let result = if command == "create" { node(&s, id) } else { selected(&s) };
+            if command == "objects" {
+                let (_, strips) = clip_parts(&result);
+                assert!(!strips.is_empty());
+                for strip in strips {
+                    inks(fill_color(strip));
+                }
+            } else {
+                let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
+                let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    inks(p.color);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+#[test]
+fn a_cyan_to_gray_gradient_expands_to_a_mesh_as_its_inks_draw_in_a_cmyk_document() {
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"gray": 0.6}}]);
+    let (mut s, _) = cmyk_gradient(stops);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, content) = clip_parts(&g);
+    let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "cyan and black ink only: {:?}", p.color);
+    }
+}
+
+#[test]
+fn create_gradient_mesh_takes_a_mixed_gradient_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, id) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!("a mesh: {:?}", node(&s, id).kind) };
+    for p in &m.points {
+        inks(p.color);
+    }
+}
+
+#[test]
+fn a_hue_gradient_of_cmyk_stops_expands_to_inks_in_a_cmyk_document() {
+    let mut s = cmyk_session();
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 1, "y": 0, "k": 0}}]);
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "method": "hue-clockwise", "stops": stops}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+/// In an RGB document the canvas mixes the stops' display colors, and the strips are those mixes,
+/// in display RGB.
+#[test]
+fn a_gradient_with_rgb_stops_expands_to_display_mixes_in_an_rgb_document() {
+    let mut s = session();
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "stops": cyan_to_rgb_red()}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    assert!(strips.iter().all(|n| matches!(fill_color(n), Color::Rgb { .. })), "mixed in display RGB");
 }
 
 #[test]
@@ -1497,4 +2329,55 @@ fn expand_info_counts_two_fills_but_not_a_plain_rectangle() {
     assert_eq!(run(&mut s, "object.expand.info", json!({}))["appearance"], json!(false), "a basic appearance");
     run(&mut s, "appearance.addFill", json!({}));
     assert_eq!(run(&mut s, "object.expand.info", json!({}))["appearance"], json!(true), "two fills");
+}
+
+/// A Transform effect left out past the effect budget (its result over 8 million lines drawn)
+/// leaves the art where it is, and Expand, Expand Appearance and Outline Stroke keep the drop
+/// shadow before it with its own offset and blur, as the canvas draws it: the object's, the fill's
+/// and the stroke's.
+#[test]
+fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
+    use craft_geom::{Anchor, PathData, Point, SubPath};
+    use vectorcraft_doc::{Appearance, Effect};
+    let anchors = (0..=30_000)
+        .map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        })
+        .collect();
+    let path = PathData::single(SubPath::new(anchors, true));
+    let bounds = path.bounds().unwrap();
+    let effects = || {
+        vec![
+            Effect { id: "stylize.dropShadow".into(), params: json!({"x": 10, "y": 5, "blur": 4}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"scaleH": 100000, "scaleV": 100000}), visible: true },
+        ]
+    };
+    let shadow = |effects: &[Effect]| match vectorcraft_render::effects::raster_effects(effects).first() {
+        Some(vectorcraft_render::effects::RasterFx::DropShadow { dx, dy, blur, .. }) => (*dx, *dy, *blur),
+        other => panic!("expected a drop shadow, got {other:?}"),
+    };
+    let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+    let basic = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0);
+    let mut object = Node::path(NodeId(1), path.clone(), basic.clone());
+    object.appearance.effects = effects();
+    let m = crate::cmd::expand::reshaped(&d, &object).unwrap();
+    assert_eq!(m.geometric_bounds(), Some(bounds), "the art stays where it is");
+    assert_eq!(shadow(&m.appearance.effects), (10.0, 5.0, 4.0), "the object's shadow");
+    let mut fill = Node::path(NodeId(2), path.clone(), basic.clone());
+    *fill.appearance.items[0].effects_mut() = effects();
+    let (_, _, _, moved) = crate::cmd::expand::fill_shape(&d, &fill, &fill.appearance.items[0], &path, bounds).unwrap();
+    assert_eq!(shadow(moved.effects()), (10.0, 5.0, 4.0), "the fill's shadow");
+    let mut stroke = Node::path(NodeId(3), path.clone(), basic);
+    *stroke.appearance.items[1].effects_mut() = effects();
+    let outlined = crate::cmd::pathops::outline_strokes(&mut d, &[], &stroke).unwrap();
+    let mut drawn = vec![];
+    outlined.walk(&mut |n| {
+        for item in &n.appearance.items {
+            if !vectorcraft_render::effects::raster_effects(item.effects()).is_empty() {
+                drawn.push(shadow(item.effects()));
+            }
+        }
+    });
+    assert_eq!(drawn, [(10.0, 5.0, 4.0)], "the stroke's shadow");
 }

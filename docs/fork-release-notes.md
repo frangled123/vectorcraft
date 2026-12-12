@@ -1,13 +1,13 @@
-# Nodus 0.24.2
+# Nodus 0.25.4
 
-合入上游的重新着色主题选择器、RGB 百分比、CJK 字距、脚本控制台、HPGL 与三维功能改进，以及画板分布、渐变分色、复合路径和大尺寸 PDF 导出修复。补充简繁中文脚本、更新窗口和新增界面文案；另补齐 105 对动态菜单／撤销／色板词条及 1,792 对引擎状态与错误提示，保留参数、文件名和命令。
+新增生产预检、语言包管理和 DWG 文件支持，改进后台保存、渐变油墨取样、PDF 栅格图像处理与原生文档压缩。
 
-发布包嵌入固定版本的共享词典与断词数据，并随 DMG 和 CLI 保留原始归属及许可；界面翻译继续使用本仓库目录。
+本版合入 [上游 vectorcraft](https://github.com/storytold/vectorcraft/commit/fdc42f4acd2a6a001038370d5b6a5a7b46e03b75)，保留色带图标和三色共用标志，更新简体和繁体中文。界面可自动跟随系统语言，也可在设置中指定。本项目为独立维护的 Apple Silicon 版本，原作者与贡献者的署名和许可随包提供。
 
-保留独立分支的原创色带图标、原生深浅色/系统着色、旧系统 ICNS、透明三色色带共用 Logo、原作者与贡献者记录。应用名称为 Nodus，自动更新与源码指向 `frangled123/vectorcraft`；命令名和文件格式保持兼容。支持 28 种界面语言（含英语）。
+## 手动升级
 
-采用公开仓库的标准 macOS ARM runner 实际编译，目标为 `aarch64-apple-darwin`。DMG 与 CLI ZIP 使用 ad-hoc 签名，未公证；macOS 可能要求在系统设置中确认“仍要打开”。附件提供 `SHA256SUMS.txt`。发布流程核验所有随附 Mach-O 的单 ARM 架构、严格签名、版本与源码提交、原生图标、许可证和上传后的实际字节。
+1. 下载 `nodus-0.25.4-macos-aarch64.dmg` 和 `SHA256SUMS.txt`，在下载目录运行 `shasum -a 256 nodus-0.25.4-macos-aarch64.dmg`，核对同名文件的摘要。
+2. 保存文档并退出 Nodus。打开 DMG，将 Nodus.app 拖入“应用程序”，确认替换旧版，再推出磁盘映像。
+3. 从“应用程序”启动，打开“关于”核对 0.25.4。本版本采用 ad-hoc 签名，未经 Apple 公证。若系统拦截，请先确认下载来源和摘要，再按 macOS“系统设置 → 隐私与安全性”中的提示选择“仍要打开”。
 
-固定构建输入与逐文件图稿清单见 `packaging/fork/release-inputs.json`。上游历史通过合并保留，具体提交及本次构建运行链接见下方。
-
-测试范围、Linux GUI 抽查及跳过项见仓库的 `docs/fork-validation.md`。
+旧版安装器会核验上游 Apple Team ID，无法用它自动替换此独立签名包。更新检查和源代码均指向 [本分支](https://github.com/frangled123/vectorcraft/tree/macos-arm64)。保留原有文档格式和 `vectorcraft-cli` 命令。

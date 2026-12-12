@@ -101,7 +101,7 @@ fn opens_every_readable_format() {
         let mime = &doc.images[&im.key].mime;
         assert_eq!(mime, if name.ends_with("tif") || name.ends_with("bmp") { "image/png" } else { format_for_name(name).unwrap().mime });
     }
-    assert!(s.execute("document.open", &json!({"name": "x.txt", "dataBase64": "aGVsbG8="})).is_err());
+    assert!(s.execute("document.open", &json!({"name": "x.xyz", "dataBase64": "aGVsbG8="})).is_err());
 }
 
 #[test]
@@ -181,6 +181,76 @@ fn planar_tiffs_read_as_their_chunky_versions() {
             assert!(close, "{what}: planar reads as chunky: {:?} against {:?}", planar.1, chunky.1);
             if let Some(want) = &want_rgba {
                 assert_eq!(&planar.1, want, "{what}: the pixels");
+            }
+        }
+    }
+}
+
+/// A 16-bit CMYK TIFF with alpha places with its alpha rounded from 16 bits, planar as chunky.
+#[test]
+fn a_16_bit_cmyk_tiff_with_alpha_places_at_16_bits() {
+    let none = vec![0u16; 6];
+    let cyan = vec![129u16, 0, 300, 0, 128, 65535];
+    let alpha = vec![65535u16, 129, 386, 0, 256, 65535];
+    for extra in [1u16, 2] {
+        let channels = [cyan.clone(), none.clone(), none.clone(), none.clone(), alpha.clone()];
+        let chunky = kept(&format!("extra samples {extra}, chunky"), &hand_tiff(5, 16, &[extra], false, &channels));
+        let planar = kept(&format!("extra samples {extra}, planar"), &hand_tiff(5, 16, &[extra], true, &channels));
+        assert_eq!(planar, chunky, "extra samples {extra}: planar reads as chunky");
+        let alphas: Vec<u8> = chunky.1.iter().skip(3).step_by(4).copied().collect();
+        assert_eq!(alphas, [255, 1, 2, 0, 1, 255], "extra samples {extra}: the alpha, rounded from 16 bits");
+    }
+}
+
+/// An opaque 16-bit CMYK TIFF's inks are rounded to the nearest 8-bit level, chunky and planar, and
+/// the stored image keeps its 16-bit samples.
+#[test]
+fn an_opaque_16_bit_cmyk_tiffs_inks_are_rounded_to_8_bits() {
+    let c = vec![0u16, 200, 0x80FF, 0x8100, 65535, 32896];
+    let m = vec![511u16, 65535, 0, 128, 129, 0];
+    let none = vec![0u16; 6];
+    let channels = [c, m, none.clone(), none];
+    let want: Vec<u8> = [[0, 2, 0, 0], [1, 255, 0, 0], [128, 0, 0, 0], [128, 0, 0, 0], [255, 1, 0, 0], [128, 0, 0, 0]].concat();
+    let chunky_bytes = hand_tiff(5, 16, &[], false, &channels);
+    let chunky = raster_image(&chunky_bytes).unwrap();
+    assert_eq!(chunky.blob.cmyk().map(|i| i.data), Some(want.clone()), "chunky: the inks");
+    assert_eq!(*chunky.blob.bytes, chunky_bytes, "chunky: the file is stored as it is");
+    let planar = raster_image(&hand_tiff(5, 16, &[], true, &channels)).unwrap();
+    assert_eq!(planar.blob.cmyk().map(|i| i.data), Some(want), "planar: the inks");
+    let stored = image::load_from_memory(&planar.blob.bytes).unwrap();
+    assert_eq!(stored.color(), image::ColorType::Rgb16, "planar: the stored image keeps 16-bit samples");
+}
+
+/// A CMYK or grayscale TIFF whose alpha follows another extra sample opens and places with that
+/// alpha, at 8 and 16 bits, chunky and planar; a CMYK one is not kept as inks. A CMYK one with two
+/// more samples than its ExtraSamples values count does too.
+#[test]
+fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
+    let none = vec![0u16; 6];
+    let full = vec![255u16; 6];
+    let other = vec![9u16, 8, 7, 6, 5, 4];
+    let alpha = vec![255u16, 128, 0, 255, 64, 1];
+    let inks = [full.clone(), none.clone(), none.clone(), none.clone()];
+    let cases = [
+        ("CMYK", 5, vec![full.clone(), none.clone(), none.clone(), none.clone(), other.clone(), alpha.clone()]),
+        ("CMYK, two more samples", 5, [&inks[..], &[other.clone(), alpha.clone(), other.clone(), full.clone()]].concat()),
+        ("gray", 1, vec![full.clone(), other.clone(), alpha.clone()]),
+    ];
+    for (what, photometric, channels) in cases {
+        for bits in [8, 16] {
+            let wide: Vec<Vec<u16>> = channels.iter().map(|ch| ch.iter().map(|v| if bits == 16 { v * 257 } else { *v }).collect()).collect();
+            for planar in [false, true] {
+                let what = format!("{what}, {bits} bits, planar {planar}");
+                let file = hand_tiff(photometric, bits, &[0, 2], planar, &wide);
+                let (inks, rgba) = kept(&what, &file);
+                assert_eq!(inks, None, "{what}: shown as RGB with its alpha");
+                let alphas: Vec<u8> = rgba.iter().skip(3).step_by(4).copied().collect();
+                assert_eq!(alphas, [255, 128, 0, 255, 64, 1], "{what}: the alpha is the second extra sample");
+                let mut s = session(100.0, 100.0, 1);
+                s.execute("file.place", &json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+                let blob = &s.doc().unwrap().doc.images[&image_of(&s).key];
+                let placed = image::load_from_memory(&blob.bytes).unwrap().to_rgba8().into_raw();
+                assert_eq!(placed, rgba, "{what}: Place reads it as Open does");
             }
         }
     }
@@ -383,16 +453,17 @@ fn open_exts_cover_every_readable_format() {
             assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
         }
     }
-    for e in OPEN_EXTS {
-        assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
     }
+    assert!(readable_format("txt").is_none(), "text documents open through their own reader, not a graphic format");
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
-        "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
-         fonts, shortcut sets, scripts, plug-ins"
+        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
+         presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -414,12 +485,25 @@ fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
         assert_eq!(filters.iter().filter(|f| f.0 == label).count(), 1, "{label} is listed once");
     }
+}
+
+/// Other Library…'s Swatch Libraries filter lists the `.ai` and `.eps` documents whose swatches load
+/// as a library, and it is the only filter of that label.
+#[test]
+fn the_swatch_library_filter_lists_ai_and_eps_files() {
+    let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_PICK_EXTS).collect();
+    for ext in ["ai", "ait", "eps", "epsf", "ase", "gpl", "acb", "vcswatches"] {
+        assert!(filters[0].1.contains(&ext), "{ext}: {:?}", filters[0]);
+    }
+    assert_eq!(filters.iter().filter(|f| f.0 == "Swatch libraries").count(), 1, "{filters:?}");
+    // File › Open still opens a `.ai` as a document, not as a swatch library.
+    assert!(!crate::cmd::swatchlib::LIBRARY_EXTS.contains(&"ai") && !opens_as_other("ai"));
 }
 
 /// The extensions usage texts list for export: one per writable format, each picking that format
@@ -449,7 +533,10 @@ fn export_extensions_name_every_writable_format() {
             "wmf",
             "plt",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pct",
+            "dwg"
         ]
     );
     for e in exts {
@@ -485,13 +572,16 @@ fn formats_query_lists_readers_writers_and_options() {
             "wmf",
             "hpgl",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pict",
+            "dwg"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
@@ -509,6 +599,9 @@ fn listed_formats(command: &str) -> Vec<String> {
 /// command writes (.ai among them).
 #[test]
 fn export_params_list_every_format_the_command_writes() {
+    // DWG export converts in a worker process, or in this one once allowed. Allowing it here gives
+    // the same result whether or not another test in this process allowed it first.
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 80.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
@@ -520,7 +613,13 @@ fn export_params_list_every_format_the_command_writes() {
             .map(|f| f.id.to_string())
             .collect();
         written.sort();
-        assert_eq!(listed_formats(command), written, "{command}; refused: {refused:?}");
+        let mut listed = listed_formats(command);
+        // Builds without a DWG decoder (web, FreeBSD on aarch64) refuse DWG.
+        if !vectorcraft_cad::dwg::DECODES {
+            assert!(refused.iter().any(|r| r.starts_with("dwg: ")), "{command} wrote DWG: {written:?}");
+            listed.retain(|f| f != "dwg");
+        }
+        assert_eq!(listed, written, "{command}; refused: {refused:?}");
     }
 }
 
@@ -572,7 +671,7 @@ fn export_without_path_returns_bytes_and_never_retargets() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert_eq!(&b64(&r)[..2], [0xFF, 0xD8]);
     assert!(r.get("path").is_none());
-    assert!(s.execute("document.export", &json!({"path": dir.join("x.dwg").to_string_lossy()})).is_err(), "DWG can't be written");
+    assert!(s.execute("document.export", &json!({"path": dir.join("x.pmd").to_string_lossy()})).is_err(), "PageMaker can't be written");
     // A never-saved document hands its native bytes back.
     let mut s = session(10.0, 10.0, 1);
     let r = s.execute("document.save", &json!({})).unwrap();
@@ -705,6 +804,36 @@ fn new_files_never_replace_a_file() {
 }
 
 #[test]
+fn native_save_defaults_ignore_remembered_pdf_and_compression() {
+    let dir = tmp_dir("native-save-defaults");
+    let mut s = session(200.0, 100.0, 1);
+    s.prefs.use_compression = true;
+    let original = dir.join("Original.vectorcraft");
+    s.execute("document.save", &json!({"path": original, "pdfCompatible": false})).unwrap();
+    let save_copy = |s: &mut Session, name: &str, mut params: Value| {
+        let path = dir.join(name);
+        params["path"] = json!(path);
+        s.execute("file.saveCopy", &params).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
+        let bytes = std::fs::read(path).unwrap();
+        (vectorcraft_format::pdf_content(&bytes).is_some(), bytes.starts_with(&[0x1f, 0x8b]))
+    };
+    assert_eq!(save_copy(&mut s, "Remembered.vectorcraft", json!({})), (false, true));
+    assert_eq!(save_copy(&mut s, "Defaults.vectorcraft", json!({"useRememberedOptions": false})), (true, false));
+    assert_eq!(
+        save_copy(&mut s, "Explicit.vectorcraft", json!({"useRememberedOptions": false, "pdfCompatible": false, "compress": true})),
+        (false, true)
+    );
+    let defaults = dir.join("DocumentSave.vectorcraft");
+    s.execute("document.save", &json!({"path": defaults, "useRememberedOptions": false})).unwrap();
+    assert!(std::fs::metadata(&defaults).unwrap().len() < 1024 * 1024);
+    let bytes = std::fs::read(defaults).unwrap();
+    assert!(vectorcraft_format::pdf_content(&bytes).is_some());
+    assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_native_save_streams_the_bytes_the_encoder_makes() {
     let d = tmp_dir("stream");
     let mut s = session(200.0, 100.0, 1);
@@ -748,8 +877,8 @@ fn a_native_save_streams_the_bytes_the_encoder_makes() {
 }
 
 /// An option given beside the path (an SVG option flat or in `svg`) and in `options` with different
-/// values is refused before anything is written; `compress`, `version`, `preview` or `precision` beside the path of a format
-/// that doesn't read it is named in the warnings.
+/// values is refused before anything is written; a native option beside the path of a format that doesn't read it is named
+/// in the warnings.
 #[test]
 fn a_save_refuses_disagreeing_options_and_names_unread_native_ones() {
     let d = tmp_dir("save-options");
@@ -849,6 +978,134 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save canceled (Background Save's Cancel) before it starts, while a native file streams into
+/// its temporary file, or after the last byte went into it, fails with `Cancelled` and leaves the
+/// file as it was, with no temporary file behind. A file encoded first is never written.
+#[test]
+fn a_canceled_save_leaves_the_file_as_it_was() {
+    /// Passes every write on, and cancels the save after the first one.
+    struct CancelAfterFirst<'a> {
+        inner: &'a mut dyn std::io::Write,
+        token: crate::cancel::CancelToken,
+    }
+    impl std::io::Write for CancelAfterFirst<'_> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(b)?;
+            self.token.cancel();
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let d = tmp_dir("stream-cancel");
+    // A small document's file goes in one piece; a large one's in several.
+    for count in [1, 1500] {
+        let mut s = session(2000.0, 2000.0, 1);
+        for i in 0..count {
+            s.execute("shape.rectangle", &json!({"x": i % 100 * 20, "y": i / 100 * 20, "width": 10, "height": 10})).unwrap();
+        }
+        let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+        s.execute("file.saveCopy", &json!({"path": path})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        assert!(job.streams());
+        let token = crate::cancel::CancelToken::new();
+        let r = crate::cancel::scope(&token, None, || {
+            job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut CancelAfterFirst { inner: w, token: token.clone() })))
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)), "{count}: {r:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{count} objects");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
+        // Canceled before it starts: the file isn't opened.
+        let mut opened = false;
+        let r = crate::cancel::scope(&token, None, || {
+            job.write_streamed(&mut |_, _| {
+                opened = true;
+                Ok(())
+            })
+        });
+        assert!(matches!(r, Err(EngineError::Cancelled)) && !opened, "{r:?}");
+    }
+    // A file encoded first (SVG): nothing reaches the writer.
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": d.join("a.svg").to_string_lossy()})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let mut writes = 0;
+    let r = crate::cancel::scope(&token, None, || {
+        job.write_streamed(&mut |_, _| {
+            writes += 1;
+            Ok(())
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    let r = crate::cancel::scope(&token, None, || {
+        job.write(|_, _| {
+            writes += 1;
+            Ok(())
+        })
+    });
+    assert!(matches!(r, Err(EngineError::Cancelled)) && writes == 0, "{r:?}");
+    assert!(!d.join("a.svg").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
+/// in place writes the others too and succeeds: the set is never left half written.
+#[test]
+fn a_save_canceled_after_its_first_file_writes_them_all() {
+    let d = tmp_dir("cancel-files");
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = d.join("logo.eps").to_string_lossy().to_string();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "options": {"useArtboards": true}})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let token = crate::cancel::CancelToken::new();
+    let mut written = vec![];
+    let r = crate::cancel::scope(&token, None, || {
+        job.write(|p, b| {
+            super::write_save_file(p, b)?;
+            written.push(p.to_string());
+            token.cancel();
+            Ok(())
+        })
+    });
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(written.len(), 3, "{written:?}");
+    assert!(written.iter().all(|p| std::path::Path::new(p).is_file()), "{written:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A save that writes several files, through a writer that does not check the file access in
+/// force, writes none of them when that access refuses one: the save refuses it itself.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_of_several_files_refused_by_the_file_access_writes_none_through_any_writer() {
+    let d = tmp_dir("refused-files");
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = d.join("logo.eps").to_string_lossy().to_string();
+    let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "options": {"useArtboards": true}})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let mut written = vec![];
+    let r = crate::file_access::confine(Some(&crate::file_access::AutomationRoots::none()), || {
+        job.write(|p, b| {
+            std::fs::write(p, b).map_err(|e| EngineError::Other(e.to_string()))?;
+            written.push(p.to_string());
+            Ok(())
+        })
+    });
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("write authority is absent")), "{r:?}");
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1169,6 +1426,216 @@ fn png_webp_and_rgb_tiff_turned_a_quarter_swap_their_resolution() {
             assert_eq!(black, [at], "{what}: the first stored pixel's corner");
         }
     }
+}
+
+/// A made-up ICC profile of `len` bytes (at least a header's 128) whose header names the color
+/// space `space`; the bytes after the header differ from place to place.
+fn icc_profile(space: &[u8; 4], len: usize) -> Vec<u8> {
+    let mut icc: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    icc[..4].copy_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(space);
+    icc[36..40].copy_from_slice(b"acsp");
+    icc
+}
+
+/// `tiff` (little-endian) with an ICCProfile tag (34675, of type UNDEFINED) holding `icc`: its first
+/// directory copied to the end of the file with the tag added in order, as [`tiff_oriented`] adds
+/// its tag.
+fn tiff_with_icc(tiff: &[u8], icc: &[u8]) -> Vec<u8> {
+    let at = usize::try_from(u32::from_le_bytes(tiff[4..8].try_into().unwrap())).unwrap();
+    let n = usize::from(u16::from_le_bytes([tiff[at], tiff[at + 1]]));
+    let mut entries: Vec<Vec<u8>> = tiff[at + 2..at + 2 + 12 * n].chunks(12).map(<[u8]>::to_vec).collect();
+    let mut out = tiff.to_vec();
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+    let data = u32::try_from(out.len()).unwrap();
+    out.extend(icc);
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+    let i = entries.iter().position(|e| u16::from_le_bytes([e[0], e[1]]) > 34675).unwrap_or(n);
+    let count = u32::try_from(icc.len()).unwrap();
+    entries.insert(i, [&34675u16.to_le_bytes()[..], &7u16.to_le_bytes(), &count.to_le_bytes(), &data.to_le_bytes()].concat());
+    let ifd = u32::try_from(out.len()).unwrap();
+    out[4..8].copy_from_slice(&ifd.to_le_bytes());
+    out.extend(u16::try_from(n + 1).unwrap().to_le_bytes());
+    out.extend(entries.concat());
+    out.extend([0; 4]);
+    out
+}
+
+/// The ICC profile and pixels of a stored image, read by the image decoder for its format.
+fn stored_pixels(what: &str, img: &RasterImage) -> (Option<Vec<u8>>, image::ExtendedColorType, image::DynamicImage) {
+    use image::ImageDecoder as _;
+    let bytes = Cursor::new(img.blob.bytes.as_slice());
+    let mut d: Box<dyn image::ImageDecoder> = match img.blob.mime.as_str() {
+        "image/png" => Box::new(image::codecs::png::PngDecoder::new(bytes).unwrap()),
+        "image/tiff" => Box::new(image::codecs::tiff::TiffDecoder::new(bytes).unwrap()),
+        other => panic!("{what}: stored as {other}"),
+    };
+    let icc = d.icc_profile().unwrap();
+    let color = d.original_color_type();
+    (icc, color, image::DynamicImage::from_decoder(d).unwrap())
+}
+
+/// An image turned by its orientation and stored as PNG keeps the gray or RGB ICC profile its file
+/// carries, and its 16-bit samples at 16 bits, from a PNG, a JPEG, a WebP and a TIFF; a TIFF the
+/// image decoder reads, stored as PNG without a turn, keeps them too. A profile of another color
+/// space than the samples' is left out.
+#[test]
+fn images_stored_as_png_keep_their_icc_profile_and_16_bit_samples() {
+    use image::{DynamicImage, ImageEncoder as _};
+    let (rgb_icc, gray_icc, cmyk_icc) = (icc_profile(b"RGB ", 600), icc_profile(b"GRAY", 300), icc_profile(b"CMYK", 400));
+    // 3 × 2, every sample's low byte different.
+    let rgb16 = image::ImageBuffer::from_fn(3, 2, |x, y| {
+        let v = u16::try_from(x * 0x1111 + y * 0x2345).unwrap();
+        image::Rgb([0x1000 + v, 0x8001 + v, 0xF0F3 - v])
+    });
+    let rgb16 = DynamicImage::ImageRgb16(rgb16);
+    let gray16 = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(3, 2, |x, y| image::Luma([u16::try_from(x * 0x3001 + y * 0x0107).unwrap()])));
+    let rgb8 = DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb([u8::try_from(x * 70 + y * 9).unwrap(), 200, 13])));
+    let png = |img: &DynamicImage, icc: &[u8], orientation: u16| {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+        enc.set_icc_profile(icc.to_vec()).unwrap();
+        enc.set_exif_metadata(exif_block(orientation, (150, 150))).unwrap();
+        img.write_with_encoder(enc).unwrap();
+        out
+    };
+    let webp = {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+        enc.set_icc_profile(rgb_icc.clone()).unwrap();
+        enc.set_exif_metadata(exif_block(6, (150, 150))).unwrap();
+        rgb8.write_with_encoder(enc).unwrap();
+        out
+    };
+    let tiff = |orientation: Option<u16>| {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::tiff::TiffEncoder::new(Cursor::new(&mut out));
+        enc.set_icc_profile(rgb_icc.clone()).unwrap();
+        rgb16.write_with_encoder(enc).unwrap();
+        match orientation {
+            Some(o) => tiff_oriented(&out, o, false, None),
+            None => out,
+        }
+    };
+    // (what, file, the ICC profile to keep, the pixels as they show, 16 bits)
+    type Case<'a> = (&'a str, Vec<u8>, Option<&'a [u8]>, DynamicImage, bool);
+    let cases: Vec<Case> = vec![
+        ("16-bit RGB PNG, orientation 6", png(&rgb16, &rgb_icc, 6), Some(&rgb_icc), rgb16.rotate90(), true),
+        ("16-bit gray PNG, orientation 8", png(&gray16, &gray_icc, 8), Some(&gray_icc), gray16.rotate270(), true),
+        ("8-bit RGB PNG, orientation 3", png(&rgb8, &rgb_icc, 3), Some(&rgb_icc), rgb8.rotate180(), false),
+        ("RGB PNG with a CMYK profile, orientation 6", png(&rgb8, &cmyk_icc, 6), None, rgb8.rotate90(), false),
+        ("WebP, orientation 6", webp, Some(&rgb_icc), rgb8.rotate90(), false),
+        ("16-bit RGB TIFF, not turned", tiff(None), Some(&rgb_icc), rgb16.clone(), true),
+        ("16-bit RGB TIFF, orientation 6", tiff(Some(6)), Some(&rgb_icc), rgb16.rotate90(), true),
+    ];
+    for (what, file, icc, want, wide) in cases {
+        let img = raster_image(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((img.width, img.height, img.blob.mime.as_str()), (want.width(), want.height(), "image/png"), "{what}");
+        let (kept, color, px) = stored_pixels(what, &img);
+        assert_eq!(kept.as_deref(), icc, "{what}: the ICC profile");
+        assert_eq!(color.bits_per_pixel() / u16::from(color.channel_count()), if wide { 16 } else { 8 }, "{what}: the sample depth");
+        if wide {
+            assert_eq!(px.to_rgb16(), want.to_rgb16(), "{what}: the samples");
+        } else {
+            assert_eq!(px.to_rgb8(), want.to_rgb8(), "{what}: the samples");
+        }
+    }
+    // A JPEG's samples change in encoding; its profile is kept.
+    let mut jpg = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 95);
+    enc.set_icc_profile(rgb_icc.clone()).unwrap();
+    rgb8.write_with_encoder(enc).unwrap();
+    let exif = [b"Exif\0\0".as_slice(), &exif_block(6, (150, 150))].concat();
+    let mut turned = jpg[..2].to_vec();
+    turned.extend([0xff, 0xe1]);
+    turned.extend(u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+    turned.extend(&exif);
+    turned.extend(&jpg[2..]);
+    let img = raster_image(&turned).unwrap();
+    assert_eq!((img.width, img.height, img.blob.mime.as_str()), (2, 3, "image/png"), "JPEG");
+    assert_eq!(stored_pixels("JPEG", &img).0, Some(rgb_icc.clone()), "JPEG: the ICC profile");
+    // Not turned, a PNG keeps its own bytes.
+    let plain = png(&rgb16, &rgb_icc, 1);
+    assert_eq!(raster_image(&plain).unwrap().blob.bytes.as_slice(), plain.as_slice(), "a PNG as taken keeps its bytes");
+}
+
+/// A CMYK TIFF stored again, because it stores one plane per ink or because its orientation turns
+/// it, keeps its ICC profile as tag 34675 and its 8 or 16 bits a sample, exactly; one that stores
+/// its inks together and isn't turned keeps its own bytes.
+#[test]
+fn cmyk_tiffs_written_again_keep_their_icc_profile_and_depth() {
+    use image::DynamicImage;
+    let icc = icc_profile(b"CMYK", 900);
+    // 3 × 2, no black, every sample's low byte different.
+    let ink = |c: usize, p: usize| -> u16 { u16::try_from(0x0101 * (c * 5 + p + 1) + 0x10 * p + c).unwrap() };
+    for bits in [8u16, 16] {
+        let sample = |c: usize, p: usize| match (c, bits) {
+            (3, _) => 0,
+            (_, 16) => ink(c, p),
+            _ => ink(c, p) & 0xFF,
+        };
+        let channels: Vec<Vec<u16>> = (0..4).map(|c| (0..6).map(|p| sample(c, p)).collect()).collect();
+        // The image decoder shows a CMYK pixel without black as 1 - C, 1 - M, 1 - Y, exactly.
+        let full = if bits == 16 { 0xFFFF } else { 0xFF };
+        let shown: Vec<u16> = (0..6).flat_map(|p| (0..3).map(|c| full - channels[c][p]).collect::<Vec<_>>()).collect();
+        let shown = if bits == 16 {
+            DynamicImage::ImageRgb16(image::ImageBuffer::from_raw(3, 2, shown).unwrap())
+        } else {
+            DynamicImage::ImageRgb8(image::RgbImage::from_raw(3, 2, shown.iter().map(|v| u8::try_from(*v).unwrap()).collect()).unwrap())
+        };
+        for planar in [false, true] {
+            let file = tiff_with_icc(&hand_tiff(5, bits, &[], planar, &channels), &icc);
+            for (orientation, want) in [(None, shown.clone()), (Some(6), shown.rotate90()), (Some(3), shown.rotate180())] {
+                let what = format!("{bits} bits, planar {planar}, orientation {orientation:?}");
+                let file = orientation.map_or_else(|| file.clone(), |o| tiff_oriented(&file, o, false, Some(150)));
+                let img = raster_image(&file).unwrap_or_else(|e| panic!("{what}: {e}"));
+                if orientation.is_none() && !planar {
+                    assert_eq!(img.blob.bytes.as_slice(), file.as_slice(), "{what}: kept as it is");
+                }
+                let (kept, color, px) = stored_pixels(&what, &img);
+                assert_eq!(kept.as_deref(), Some(icc.as_slice()), "{what}: the ICC profile");
+                let depth = if bits == 16 { image::ExtendedColorType::Cmyk16 } else { image::ExtendedColorType::Cmyk8 };
+                assert_eq!(color, depth, "{what}: the sample depth");
+                assert_eq!(px, want, "{what}: the samples");
+            }
+        }
+    }
+}
+
+/// A CMYK JPEG turned by its orientation and stored as a CMYK TIFF keeps its whole ICC profile,
+/// put together from the two APP2 segments a profile larger than one segment is split into.
+#[test]
+fn a_turned_cmyk_jpeg_keeps_its_icc_profile_from_every_segment() {
+    use vectorcraft_render::encode::jpeg::{self, ColorModel, JpegOptions};
+    let icc = icc_profile(b"CMYK", 70_000);
+    let inks: Vec<u8> = (0..16u32 * 8).flat_map(|i| [u8::try_from(i).unwrap(), 0, 0, 40]).collect();
+    let o = JpegOptions { color_model: ColorModel::Cmyk, embed_icc: false, ..Default::default() };
+    let jpg = jpeg::encode(&inks, 16, 8, 100, None, &o).unwrap();
+    let exif = [b"Exif\0\0".as_slice(), &exif_block(6, (300, 300))].concat();
+    let mut file = jpg[..2].to_vec();
+    file.extend([0xff, 0xe1]);
+    file.extend(u16::try_from(exif.len() + 2).unwrap().to_be_bytes());
+    file.extend(&exif);
+    let chunks: Vec<&[u8]> = icc.chunks(65_519).collect();
+    assert_eq!(chunks.len(), 2, "the profile takes two segments");
+    for (i, chunk) in chunks.iter().enumerate() {
+        file.extend([0xff, 0xe2]);
+        file.extend(u16::try_from(chunk.len() + 16).unwrap().to_be_bytes());
+        file.extend(b"ICC_PROFILE\0");
+        file.extend([u8::try_from(i + 1).unwrap(), 2]);
+        file.extend(*chunk);
+    }
+    file.extend(&jpg[2..]);
+    let img = raster_image(&file).unwrap();
+    assert_eq!((img.width, img.height, img.blob.mime.as_str()), (8, 16, "image/tiff"));
+    let (kept, color, _) = stored_pixels("CMYK JPEG", &img);
+    assert_eq!(color, image::ExtendedColorType::Cmyk8);
+    assert!(kept.as_deref() == Some(icc.as_slice()), "the whole ICC profile: {:?} bytes", kept.map(|k| k.len()));
 }
 
 /// With `importer` named, a file up to the importer's limit is read whole and a larger one is an

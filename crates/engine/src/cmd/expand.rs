@@ -11,21 +11,20 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, SubPath, Vec2, shapes};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
-use super::pathops::{assemble, node_path, outline_strokes, replace_leaves, styled_copy, with_transparency};
+use super::pathops::{assemble, node_path, outlinable, outline_strokes, replace_leaves, styled_copy, with_transparency};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 const C: &str = "object.expand";
@@ -47,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines, live shapes → paths, effects baked, blends → groups of their steps, repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
+            "{object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand), live shapes → paths, effects baked, blends → groups of their steps, repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids}",
             has_selection,
             expand
         ),
@@ -56,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands, which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus; symbolArt, when the selection holds symbol instances that Object expands: true when only their art holds it, which Fill and Stroke reach only with Object on)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands: true when only their art holds it, which Fill and Stroke reach only with Object on)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -82,6 +81,25 @@ pub fn has_appearance(s: &Session) -> bool {
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
     roots.iter().filter_map(|r| st.doc.node(*r)).any(|n| super::effectcmd::expandable_except(n, &kept))
+}
+
+/// What `object.expand` fails with when it changes nothing.
+pub const NOTHING_TO_EXPAND: &str = "Expand: nothing to expand";
+
+/// Why `object.expand` refuses the selection whatever its art holds: an object of a dynamic symbol instance's art is
+/// selected on its own ([`super::brushsym::part_only`]). The whole instance selected is not refused. Object › Expand…
+/// is dimmed in the menus with this reason, ahead of [`has_expandable`], which reads nothing for such a selection.
+pub fn selection_refused(s: &Session) -> Option<String> {
+    super::edit::no_symbol_part(s).err()
+}
+
+/// Has the selection something that one of Expand's options (Object, Fill, Stroke) expands, as
+/// `object.expand.info` reports it? Object › Expand… is dimmed in the menus when it has nothing,
+/// and `object.expand` then fails with [`NOTHING_TO_EXPAND`].
+pub fn has_expandable(s: &Session) -> bool {
+    let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
+    let e = Expandable::of(&super::dimension::without_kept(&st.doc, &roots), &roots);
+    e.object() || e.fill || e.stroke
 }
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
@@ -182,28 +200,44 @@ impl Expandable {
         n.walk(&mut |c| {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
-            e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. });
+            e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. }) || c.extras().flare.is_some() || c.extras().generated.is_some();
             e.effects |= !c.appearance.effects.is_empty();
             e.envelope |= matches!(c.kind, NodeKind::Envelope { .. });
             e.blends |= matches!(c.kind, NodeKind::Blend { .. });
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
             e.repeats |= matches!(c.kind, NodeKind::Repeat(_));
             e.intertwines |= matches!(c.kind, NodeKind::Intertwine { .. });
+            // Type's outlines take its characters' stroke and fill, and a path of its whole outline
+            // takes the type object's own fills and strokes (see `type.createOutlines`).
+            // Any stroke Outline Stroke outlines, not only the topmost one.
+            let own_stroke = c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
+            let own_pattern = c.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
+            let own_gradient = c.appearance.items.iter().any(|i| gradient_fill(i).is_some());
+            // Type without an outline (empty, or only spaces) gets no path for its own fills and strokes.
+            let whole = match &c.kind {
+                NodeKind::Text(t) if own_stroke || own_pattern || own_gradient => text_whole_outline(t),
+                _ => None,
+            };
             e.stroke |= match &c.kind {
-                // Type's outlines take its characters' stroke (see `type.createOutlines`).
-                NodeKind::Text(t) => t.runs.iter().any(|r| r.style.has_stroke()),
-                _ => shape && !c.appearance.stroke_paint().is_none(),
+                NodeKind::Text(t) => (own_stroke && whole.is_some()) || t.runs.iter().any(|r| r.style.has_stroke()),
+                _ => shape && own_stroke,
             };
             // Once one is found, the next path is not measured.
             e.gradient = e.gradient
                 || match &c.kind {
-                    NodeKind::Text(t) => t.runs.iter().any(|r| matches!(r.style.fill, Paint::Gradient(_))),
+                    NodeKind::Text(t) => {
+                        text_gradient_expands(d, t)
+                            || (own_gradient && whole.as_ref().is_some_and(|(path, tb)| text_object_gradient_expands(d, c, path, *tb)))
+                    }
                     _ => shape && gradient_expands(d, c),
                 };
             e.fill |= e.gradient;
             e.fill |= match &c.kind {
-                NodeKind::Text(t) => t.runs.iter().any(|r| matches!(&r.style.fill, Paint::Pattern { pattern, .. } if d.pattern(pattern).is_some())),
-                _ => shape && c.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()),
+                NodeKind::Text(t) => {
+                    (own_pattern && whole.is_some())
+                        || t.runs.iter().any(|r| matches!(&r.style.fill, Paint::Pattern { pattern, .. } if d.pattern(pattern).is_some()))
+                }
+                _ => shape && own_pattern,
             };
         });
     }
@@ -245,6 +279,66 @@ fn gradient_expands(d: &Document, l: &Node) -> bool {
                 && piece_gradient_expands(d, c));
     });
     any
+}
+
+/// Whether type `t` has a gradient fill that Fill expands once Object has outlined it: one of the
+/// paths `type.createOutlines` makes of its glyphs, ruby glyphs and underline and strikethrough
+/// bars, each painted as its run with its unplaced gradients fitted to the layout's bounds, or the
+/// path filled with its run's stroke under a transform that is not a similarity, has one
+/// ([`gradient_expands`] on that path). Inline graphics and color glyphs become other art. Leaves
+/// the document as it is and stops at the first such path.
+fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
+    let gradient =
+        |st: &vectorcraft_doc::CharStyle| matches!(st.fill, Paint::Gradient(_)) || (st.has_stroke() && matches!(st.stroke, Paint::Gradient(_)));
+    if !t.runs.iter().any(|r| gradient(&r.style)) {
+        return false;
+    }
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let first = t.first_style();
+    let expands = |run: usize, outline: &BezPath| {
+        let style = t.runs.get(run).map_or(&first, |r| &r.style);
+        if !gradient(style) {
+            return false;
+        }
+        let path = PathData::from_bezpath(outline);
+        if path.is_empty() {
+            return false;
+        }
+        let mut piece = Node::path(NodeId(u64::MAX), path, Appearance::default());
+        let stroke = vectorcraft_render::effects::paint_type_piece(&mut piece, style, lay.bounds, t.xf);
+        gradient_expands(d, &piece) || stroke.is_some_and(|s| gradient_expands(d, &s))
+    };
+    let inline = |gi: usize| lay.inlines.iter().find(|i| i.glyph == gi).is_some_and(|i| t.runs.get(i.run).is_some_and(|r| r.inline.is_some()));
+    lay.glyphs.iter().enumerate().any(|(gi, g)| !inline(gi) && g.image.is_none() && g.colour.is_none() && expands(g.run, &g.outline))
+        || lay.ruby.iter().any(|g| expands(g.run, &g.outline))
+        || vectorcraft_text::decorations(&lay, vectorcraft_text::FontDb::global(), t).iter().any(|(run, bar)| expands(*run, bar))
+}
+
+/// The path of type `t`'s whole outline in the document (glyphs, ruby glyphs and underline and
+/// strikethrough bars), which `type.createOutlines` paints with the type object's own fills and
+/// strokes, and the layout's bounds there; `None` when the type has no outline.
+fn text_whole_outline(t: &TextObject) -> Option<(PathData, Rect)> {
+    let db = vectorcraft_text::FontDb::global();
+    let lay = vectorcraft_text::layout(db, t);
+    let mut all = BezPath::new();
+    for g in lay.glyphs.iter().chain(&lay.ruby) {
+        all.extend(g.outline.iter());
+    }
+    for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
+        all.extend(bar.iter());
+    }
+    let path = PathData::from_bezpath(&all).transformed(t.xf);
+    (!path.is_empty()).then(|| (path, t.xf.transform_rect_bbox(lay.bounds)))
+}
+
+/// Whether type node `n` has a gradient fill of its own (not its characters') that Fill expands
+/// once Object has outlined it: [`gradient_expands`] on `path`, the type's whole outline
+/// ([`text_whole_outline`]), with its unplaced gradients fixed to `tb`, the layout's bounds in the
+/// document. Leaves the document as it is.
+fn text_object_gradient_expands(d: &Document, n: &Node, path: &PathData, tb: Rect) -> bool {
+    let mut appearance = Appearance { items: n.appearance.items.clone(), ..Default::default() };
+    appearance.pin_gradients(tb);
+    gradient_expands(d, &Node::path(NodeId(u64::MAX), path.clone(), appearance))
 }
 
 /// [`gradient_expands`] for a path that no live-effect plug-in paints ([`expand_piece_fills`]).
@@ -392,7 +486,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = expand_pattern_fills(s);
     }
     if s.doc()?.revision == rev0 {
-        return Err(EngineError::Other("Expand: nothing to expand".into()));
+        return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
     }
     if !ended.is_empty() || !lifted.is_empty() {
         s.edit("Expand", |d, sel| {
@@ -411,7 +505,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
         if !kept.is_empty() && s.doc()?.doc.layers == before.layers {
-            return Err(EngineError::Other("Expand: nothing to expand".into()));
+            return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
     }
     squash(s, from, "Expand");
@@ -427,9 +521,17 @@ fn end_dimension_links(s: &mut Session, ended: &mut Vec<EndedLink>) -> Result<()
     Ok(())
 }
 
+/// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
+/// of their parts.
 fn drop_live(n: &mut Node) {
     if let NodeKind::Path { live, .. } = &mut n.kind {
         *live = None;
+    }
+    if n.extras().flare.is_some() {
+        n.extras_mut().flare = None;
+    }
+    if n.extras().generated.is_some() {
+        n.extras_mut().generated = None;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
@@ -512,7 +614,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 /// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`]).
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
     let content = if g.gradient.kind == GradientKind::Freeform {
-        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d.color_mode.model()))?;
+        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
         vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))]
     } else {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
@@ -520,10 +622,11 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         let (g, runs) = padded_on(g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
+        let mixed = as_drawn(&g.gradient, d);
         match to {
-            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&g.gradient)))],
+            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&mixed)))],
             GradientTo::Objects(n) => frame
-                .pieces(&g.gradient, n as usize, runs)
+                .pieces(&mixed, n as usize, runs)
                 .into_iter()
                 .map(|(shape, (color, opacity))| {
                     let fill = FillLayer { opacity, overprint: f.overprint, ..FillLayer::new(Paint::solid(color)) };
@@ -606,7 +709,9 @@ pub(crate) fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     if carry.moves(&m.appearance) {
         carry.apply(&mut m.appearance);
     }
-    // So do the raster effects of its fills and strokes.
+    // So do the raster effects of it and of its fills and strokes, by the Transform effects that
+    // moved it.
+    carry.hide_skipped(&mut m.appearance.effects);
     vectorcraft_render::effects::follow_items(&mut m);
     m.appearance.effects = without_geometry(&m.appearance.effects);
     Some(m)
@@ -634,7 +739,8 @@ pub(crate) fn fill_shape(
     if carry.moves(&one) {
         carry.apply(&mut one);
     }
-    let moved = one.items.pop().unwrap_or_else(|| item.clone());
+    let mut moved = one.items.pop().unwrap_or_else(|| item.clone());
+    carry.hide_skipped(moved.effects_mut());
     Some((with_path(l, outline.clone()), outline, b, moved))
 }
 
@@ -884,8 +990,8 @@ fn blended(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal
 }
 
-/// Whether `n` (art of `d`) is or holds an image with see-through pixels (key in `keys`), a
-/// colorize paint that `colorize` counts, opacity or a blending mode of its own or of a group in
+/// Whether `n` (art of `d`) is or holds an image with see-through pixels (key in `keys`, a
+/// color-masked image's masked pixels counted as its own), a colorize paint that `colorize` counts, opacity or a blending mode of its own or of a group in
 /// `n`, or anywhere when `on`, also in the tile art of the pattern fills of the paths in `n`, down
 /// to `levels` patterns. Hidden art doesn't count.
 fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
@@ -894,7 +1000,9 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
     }
     let on = on || blended(n);
     match &n.kind {
-        NodeKind::Image(im) => on || keys.contains(&im.key) || (n.extras().colorize.is_some() && colorize(d, n)),
+        NodeKind::Image(im) => {
+            on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
+        }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
         }
@@ -1069,21 +1177,27 @@ fn random_brushes_baked<'a>(
     std::borrow::Cow::Owned(def)
 }
 
-/// Does brush `name` of `brushes` draw different art for different points: a calligraphic or
-/// scatter brush with Random variation, or a bristle brush?
-fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str) -> bool {
+/// Does brush `name` of `brushes`, with the stroke's own brush settings `options`, draw different
+/// art for different points: a calligraphic or scatter brush with Random variation, or a bristle
+/// brush?
+fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str, options: &serde_json::Map<String, Value>) -> bool {
     use vectorcraft_brush::{BrushKind, Variation};
-    brushes.iter().find(|b| b.name == name).is_some_and(|b| match &b.kind {
+    let Some(brush) = brushes.iter().find(|b| b.name == name) else { return false };
+    let edited = if options.is_empty() { None } else { brush.with_stroke_options(options).ok() };
+    let b = edited.as_ref().unwrap_or(brush);
+    match &b.kind {
         BrushKind::Calligraphic(c) => c.modes().contains(&Variation::Random),
         BrushKind::Scatter(s) => s.modes().contains(&Variation::Random),
         BrushKind::Bristle(_) => true,
         BrushKind::Art(_) | BrushKind::Pattern(_) => false,
-    })
+    }
 }
 
 /// Is `n` a path with a visible stroke whose brush varies at random ([`draws_random_art`])?
 fn random_brushed(brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
-    let random = |st: &vectorcraft_doc::appearance::StrokeLayer| st.visible && st.brush.as_deref().is_some_and(|b| draws_random_art(brushes, b));
+    let random = |st: &vectorcraft_doc::appearance::StrokeLayer| {
+        st.visible && st.brush.as_deref().is_some_and(|b| draws_random_art(brushes, b, &st.brush_options))
+    };
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if random(st)))
 }
@@ -1268,24 +1382,47 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     Some(art)
 }
 
-/// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
-/// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
-/// color model their stops share; display RGB where models differ. Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored in `doc_model` (the document's model) the way `paint.setFill`
-/// stores an RGB color ([`super::paint::stored_color`]).
-pub(crate) fn gradient_sampler(g: &GradientPaint, bounds: Rect, doc_model: Model) -> Box<dyn Fn(Point) -> (Color, f32) + '_> {
+/// The color and opacity gradient fill `g` paints at a document point of an object whose box is
+/// `bounds`, with the end colors continuing past the ends. In an RGB document, stops keep their
+/// shared color model, or mix in display RGB when their models differ. In a CMYK document,
+/// expanded stops (including generated midpoint colors) that are not all CMYK or all gray, or
+/// that a method other than Classic mixes, separate through the document's own profiles and mix
+/// as inks ([`as_drawn`]). Freeform points mix in their shared model in either document mode
+/// ([`vectorcraft_color::Freeform::model_field`]). When their models differ, a CMYK document
+/// separates the points through its own profiles and mixes the inks; an RGB document mixes them
+/// in display RGB.
+pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let field = g.freeform_on(b).model_field(spread_scale(b));
-        let store_in = (field.model().is_none() && doc_model != Model::Rgb).then_some(doc_model);
-        return Box::new(move |p| {
-            let (c, a) = field.sample(p);
-            (super::paint::stored_color(store_in, c), a)
-        });
+        let (mut freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        if freeform.shared_model().is_none()
+            && let Some(to) = super::paint::StoreIn::document(doc)
+        {
+            let (cms, intent) = (to.cms(), to.cms().settings().intent);
+            for p in &mut freeform.to_mut().points {
+                let [c, m, y, k] = cms.to_cmyk(&p.color, intent);
+                p.color = Color::cmyk(c, m, y, k);
+            }
+        }
+        let field = freeform.model_field(scale);
+        return Box::new(move |p| field.sample(p));
     }
-    let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
-    Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
+    let (geom, spread, kind) = (g.resolve(bounds), g.gradient.spreader(), g.gradient.kind);
+    let mixed = as_drawn(&g.gradient, doc);
+    Box::new(move |p| mixed.sample_keep_model(spread(geom.param_at(kind, p)) as f32))
+}
+
+/// Gradient `g` as the canvas mixes its colors in document `d`: in a CMYK document, its stops
+/// separated through the document's own profiles and mixed as inks where they would not already
+/// mix that way ([`vectorcraft_color::Gradient::in_inks`]); otherwise `g` as it is.
+fn as_drawn<'g>(g: &'g Gradient, d: &Document) -> std::borrow::Cow<'g, Gradient> {
+    use std::borrow::Cow;
+    if g.mixes_as_inks() {
+        return Cow::Borrowed(g);
+    }
+    let Some(to) = super::paint::StoreIn::document(d) else { return Cow::Borrowed(g) };
+    let (cms, intent) = (to.cms(), to.cms().settings().intent);
+    g.in_inks(|c| cms.to_cmyk(c, intent)).map_or(Cow::Borrowed(g), Cow::Owned)
 }
 
 /// For stops repeated by [`padded_on`]: where along the vector (0 to 1) their first run starts and
@@ -1358,8 +1495,9 @@ fn band_edges(lo: f64, hi: f64, n: usize, runs: Option<(f64, usize)>) -> Vec<f64
 fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32))> {
     let at = |t: f64| (t, g.sample_keep_model(t as f32));
     let mut v = vec![at(t0)];
-    // A Perceptual gradient curves between its stops: the mesh takes a column at each of the stops
-    // its expansion adds, so the linear mix between columns follows that curve.
+    // A Perceptual gradient, or one mixed around the hue wheel, curves between its stops: the mesh
+    // takes a column at each of the stops its expansion adds, so the linear mix between columns
+    // follows that curve.
     if !g.method.is_classic() {
         v.extend(g.expanded().map(|(o, ..)| f64::from(o)).filter(|o| *o > t0 && *o < t1).map(at));
     }
@@ -1487,7 +1625,7 @@ impl Frame {
             // Every column is at a corner, where `from_grid`'s tangent is the mean of the two
             // sides: each handle along a ring points a third of the way along its own side, so
             // the sides stay straight.
-            let side = |v: f64, from: usize, to: Option<&f64>| to.map_or(vectorcraft_geom::Vec2::ZERO, |&u| (at(u, v) - at(CORNERS[from], v)) / 3.0);
+            let side = |v: f64, from: usize, to: Option<&f64>| to.map_or(craft_geom::Vec2::ZERO, |&u| (at(u, v) - at(CORNERS[from], v)) / 3.0);
             for (r, &v) in ts.iter().enumerate() {
                 for c in 0..CORNERS.len() {
                     if let Some(point) = mesh.points.get_mut(r * CORNERS.len() + c) {

@@ -1,8 +1,8 @@
 use super::*;
 use crate::testutil::*;
 use crate::{Mods, ScreenFrame};
+use craft_geom::Vec2;
 use vectorcraft_doc::{Guide, Selection};
-use vectorcraft_geom::Vec2;
 
 fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -106,6 +106,21 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 497.0), (500.0, Some("artboard".into())), "the artboard's right edge");
     assert_eq!(drag(false, 248.0), (250.0, Some("center".into())), "the artboard's centre");
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
+}
+
+/// #8531: in a document with more anchors than the snap targets gather, a guide dragged out of
+/// the top ruler still lands on the edge of the rectangle drawn last, over all of them.
+#[test]
+fn a_new_guide_snaps_to_the_newest_object_over_many_anchors() {
+    let (d, _) = doc_with_rect_over_many_anchors();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let m = Mods::default();
+    let mut g = NewGuide::new(&c, false, None);
+    assert_eq!(g.pointer(&c, &ev(PointerKind::Drag, 300.0, -5.0, m), false), vec![], "still over the ruler");
+    let a = g.pointer(&c, &ev(PointerKind::Drag, 300.0, 301.0, m), true);
+    assert_eq!(a.last(), Some(&Action::Preview("guide.add".into(), json!({"vertical": false, "pos": 300.0}))), "onto the bottom edge: {a:?}");
+    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 300.0, 301.0, m), true), vec![Action::Commit]);
 }
 
 /// Preferences › Smart Guides (#394) reach a guide dragged out of a ruler: Snapping
@@ -253,6 +268,24 @@ fn new_ruler_guide_alt_snaps_on_the_effective_axis() {
     }
 }
 
+/// A guide dragged out of a ruler snaps to whole pixels with Snap to Pixel only while the Pixel
+/// Snapping Options' While Moving is on; While Drawing and While Scaling do not change it.
+#[test]
+fn new_ruler_guide_follows_the_while_moving_option() {
+    use crate::PixelSnap;
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let off = ToolContext { smart_guides: false, snap_to_point: false, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (pixel_snap, expected) in
+        [(PixelSnap { moving: false, ..PixelSnap::default() }, 226.4), (PixelSnap { drawing: false, scaling: false, moving: true }, 226.0)]
+    {
+        let c = ToolContext { pixel_snap, ..off };
+        let mut g = NewGuide::new(&c, true, None);
+        let actions = g.pointer(&c, &ev(PointerKind::Drag, 226.4, 237.6, Mods::default()), true);
+        assert_eq!(actions.last(), Some(&Action::Preview("guide.add".into(), json!({"vertical": true, "pos": expected}))), "{pixel_snap:?}");
+    }
+}
+
 /// With Smart Guides off, Snap to Point pulls a dragged guide onto the anchors (within its
 /// distance), not the edges' midpoints.
 #[test]
@@ -288,7 +321,7 @@ fn an_artboard_guide_is_picked_and_snapped_to_across_its_artboard_only() {
     d.artboards.push(vectorcraft_doc::Artboard {
         id,
         name: "B".into(),
-        rect: vectorcraft_geom::Rect::new(600.0, 0.0, 900.0, 300.0),
+        rect: craft_geom::Rect::new(600.0, 0.0, 900.0, 300.0),
         locked: false,
         show_center_mark: false,
         show_cross_hairs: false,

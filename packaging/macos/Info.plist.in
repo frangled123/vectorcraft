@@ -11,6 +11,9 @@
   <key>CFBundleLocalizations</key>
   <array>
     <string>en</string>
+    <string>ar</string>
+    <string>fa</string>
+    <string>gu</string>
     <string>hi</string>
     <string>el</string>
     <string>ja</string>
@@ -130,6 +133,18 @@
     <dict>
       <key>CFBundleTypeName</key><string>DXF</string>
       <key>CFBundleTypeExtensions</key><array><string>dxf</string></array>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>DWG</string>
+      <key>CFBundleTypeExtensions</key><array><string>dwg</string><string>dws</string><string>dwt</string></array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>HP-GL</string>
+      <key>CFBundleTypeExtensions</key><array><string>plt</string><string>hpgl</string><string>hgl</string><string>hpg</string></array>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Alternate</string>
     </dict>

@@ -12,7 +12,8 @@
 //! `object.objectsOnPath.selectMember` chooses one object of a selected group (its Select/Move
 //! widget), and `object.objectsOnPath.moveMember` moves one object to another's place along the
 //! path, the objects between it and that place each moving one place toward where it was; hidden
-//! and locked objects keep their places.
+//! and locked objects keep their places. `object.objectsOnPath.detach` takes one object out of its
+//! group, just above it, and the others move up the path.
 //!
 //! After every edit, [`refresh`] puts the objects of each Objects on Path group that changed back
 //! on its path: editing the path moves them, an object moved on its own goes back to its place,
@@ -21,15 +22,16 @@
 //!
 //! Behavior: <https://helpx.adobe.com/illustrator/using/objects-on-path.html> (the tool and
 //! Object › Objects on Path › Attach; the order on the path, the attachment point, the distribution,
-//! the objects squared to the path; Pivot and Rotate; path edits realign the objects; Expand).
+//! the objects squared to the path; Pivot and Rotate; path edits realign the objects; Detach and
+//! the objects that move up the path after it; Expand).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
 use super::edit::{roots_of, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
@@ -76,6 +78,15 @@ pub fn specs() -> Vec<CommandSpec> {
             move_member
         ),
         cmd!(
+            "object.objectsOnPath.detach",
+            "Detach Object from Path",
+            [],
+            None,
+            "{member?: id of an object of an Objects on Path group (default: the object chosen with the selected group's Select/Move widget); neither the object nor the group may be hidden or locked} take one object off the path, out of its group and just above the group in the Layers panel, where it stays as drawn and is selected alone. The group's other objects move up the path in their order: with Auto Space they spread evenly again, and a Space value and the start are kept. The group and its path stay, even with one object or none left → {group, member}",
+            has_doc,
+            detach
+        ),
+        cmd!(
             "object.objectsOnPath.expand",
             "Expand",
             ["Object", "Objects on Path"],
@@ -91,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The Objects on Path groups of `ids`: the ones among them, and the innermost one around each
 /// object in one.
-fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn groups_of(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let mut out = vec![];
     for id in ids {
         let group = d.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| d.node(*a).is_some_and(is_objects_on_path));
@@ -383,6 +394,47 @@ fn move_member(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "group": g.0, "member": member.0, "index": index }))
 }
 
+// ---------- Detach ----------
+
+/// The object chosen with the Select/Move widget of the one selected Objects on Path group.
+fn chosen_member(s: &Session) -> Option<NodeId> {
+    let st = s.active()?;
+    match st.selection.objects[..] {
+        [_] => st.selection.on_path_member,
+        _ => None,
+    }
+}
+
+fn detach(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.objectsOnPath.detach";
+    const CHOOSE: &str = "choose the object to detach with its Select/Move widget";
+    let (g, member) = if p.get("member").is_none_or(Value::is_null) {
+        let chosen = chosen_member(s).ok_or_else(|| bad(C, CHOOSE))?;
+        let found = member_param(s, &json!({ "member": chosen.0 }), "member", C)?;
+        if s.active().is_none_or(|st| st.selection.objects[..] != [found.0]) {
+            return Err(bad(C, CHOOSE));
+        }
+        found
+    } else {
+        member_param(s, p, "member", C)?
+    };
+    // The object goes just above the group, in the group's parent, and keeps where it is drawn.
+    // When the group is itself an object on another group's path, the object goes above that
+    // group instead (and so on outward), so it does not join that path. The refresh after the edit
+    // removes it from the group's record and moves the others up the path.
+    s.edit("Detach Object from Path", |d, sel| {
+        let mut above = g;
+        while let Some(p) = d.parent_of(above).filter(|p| d.node(*p).is_some_and(is_objects_on_path)) {
+            above = p;
+        }
+        let (parent, index, _) = d.position(above).ok_or(EngineError::NoNode(above))?;
+        d.move_node(member, parent, index + 1)?;
+        sel.set([member]);
+        Ok(())
+    })?;
+    Ok(json!({ "group": g.0, "member": member.0 }))
+}
+
 // ---------- Expand ----------
 
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
@@ -413,6 +465,30 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
         }
     }
     placed
+}
+
+/// The Objects on Path groups in object `id` and inside it, outer ones first; empty when it holds
+/// none.
+pub(crate) fn groups_in(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    fn walk(n: &Node, out: &mut Vec<NodeId>) {
+        if is_objects_on_path(n) {
+            out.push(n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, out);
+        }
+    }
+    let mut out = vec![];
+    if let Some(n) = doc.node(id) {
+        walk(n, &mut out);
+    }
+    out
+}
+
+/// Put the objects of `groups` (outer ones first, from [`groups_in`]) back on their paths, inner
+/// groups first, as [`refresh`] does. Returns the groups that placing changed.
+pub(crate) fn place_groups(doc: &mut Document, groups: &[NodeId]) -> Vec<NodeId> {
+    groups.iter().rev().copied().filter(|id| place_in(doc, *id)).collect()
 }
 
 /// Members of the group `id` that the edit replaced with new art at the same index keep their
@@ -447,15 +523,7 @@ fn place_in(doc: &mut Document, id: NodeId) -> bool {
 /// The Objects on Path groups among `after` and inside them that are not the same nodes as before
 /// (`before`: the same list before the edit), outer ones first.
 fn changed_groups(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if is_objects_on_path(a) {
             out.push(a.id);
         }

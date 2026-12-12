@@ -2,5 +2,14 @@
   "CMYK",
   "PPI",
   "…",
-  "{w} × {h} pt"
+  "{w} × {h} pt",
+  "CSS hsl()",
+  "CSS oklch()",
+  "CSS rgb()",
+  "Discord",
+  "HSB",
+  "Lab",
+  "RGB",
+  "Unicode",
+  "{size} — {file}"
 ]

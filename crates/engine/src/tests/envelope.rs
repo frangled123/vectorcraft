@@ -1,11 +1,11 @@
 //! Envelope Distort: Reset with Warp / Mesh, Envelope Options, Release, Expand and Object → Expand,
 //! driven through `Session::execute`.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions, PreserveShape};
 use vectorcraft_doc::{Knockout, Node, NodeKind, OpacityMask};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -123,6 +123,29 @@ fn reset_with_warp_and_mesh_switch_the_kind_and_keep_the_content() {
     assert!(s.execute("object.envelope.resetWithMesh", &json!({})).is_err());
 }
 
+/// `object.mesh.addLine` at a point a mesh envelope already has (one stored without handles) adds
+/// no line and records no undo step, with or without a `color`; a point between its lines adds
+/// them as one step.
+#[test]
+fn mesh_envelope_add_line_at_a_mesh_point_records_no_undo_step() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let before = kind(&s, e);
+    assert!(matches!(&before, EnvelopeKind::Mesh { handles, .. } if handles.is_empty()), "{before:?}");
+    let undo_len = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo_len(&s);
+    for (x, y) in [(100.0, 100.0), (300.0, 200.0), (200.0, 150.0), (300.0, 150.0)] {
+        s.execute("object.mesh.addLine", &json!({"id": e.0, "x": x, "y": y})).unwrap();
+        assert_eq!((kind(&s, e), undo_len(&s)), (before.clone(), n), "({x}, {y}): nothing changed");
+    }
+    // An envelope's points carry no color, so a color there changes nothing either.
+    s.execute("object.mesh.addLine", &json!({"id": e.0, "x": 200, "y": 150, "color": "#00ff00"})).unwrap();
+    assert_eq!((kind(&s, e), undo_len(&s)), (before.clone(), n), "a color changes nothing");
+    s.execute("object.mesh.addLine", &json!({"id": e.0, "x": 150, "y": 125})).unwrap();
+    assert!(matches!(kind(&s, e), EnvelopeKind::Mesh { rows: 3, cols: 3, .. }), "{:?}", kind(&s, e));
+    assert_eq!(undo_len(&s), n + 1);
+}
+
 /// A new warp envelope bends with its style's Bézier net (`version` [`live::WARP_NET`]) and keeps
 /// it through Reset with Warp. One saved before the version existed keeps the earlier map when its
 /// warp or its options change.
@@ -130,7 +153,7 @@ fn reset_with_warp_and_mesh_switch_the_kind_and_keep_the_content() {
 fn new_warp_envelopes_take_the_net_and_saved_ones_keep_their_map() {
     // The surface point a quarter of the way along the top edge.
     let quarter = |s: &Session, e| live::EnvelopeMap::of(&node(s, e)).unwrap().surface_mesh(4, 4, vectorcraft_color::Color::BLACK).points[1].p;
-    let at = |x, y| vectorcraft_geom::Point::new(x, y);
+    let at = |x, y| craft_geom::Point::new(x, y);
     let mut s = session();
     let (_, e) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "flag", "bend": 40}));
     assert!(matches!(kind(&s, e), EnvelopeKind::Warp { version: live::WARP_NET, .. }), "{:?}", kind(&s, e));
@@ -173,7 +196,7 @@ fn release_gives_back_the_warp_shape_as_a_mesh_and_keeps_the_transparency() {
     let mut s = session();
     let (a, e) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 50}));
     s.execute("transparency.set", &json!({"opacity": 40, "blend": "multiply"})).unwrap();
-    let mask = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
+    let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("mask", |d, _| {
         d.node_mut(e).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
         Ok(())
@@ -213,7 +236,7 @@ fn expand_keeps_name_transparency_knockout_and_mask() {
     let mut s = session();
     let (_, e) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "bulge", "bend": 40}));
     s.execute("transparency.set", &json!({"opacity": 70, "isolate": true, "knockout": "on"})).unwrap();
-    let mask = Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
+    let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("name and mask", |d, _| {
         let n = d.node_mut(e).unwrap();
         n.name = Some("Banner".into());
@@ -714,7 +737,7 @@ fn an_envelope_of_rotated_type_maps_from_its_rotated_outlines() {
 /// horizon), the point counts where it is, as the renderer draws it.
 #[test]
 fn an_envelope_of_type_in_perspective_maps_from_its_projected_outlines() {
-    use vectorcraft_geom::Homography;
+    use craft_geom::Homography;
     // Every point of the type is past this one's horizon.
     let horizon = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]);
     for (h, crosses) in [(Homography([[1.0, 0.3, 0.0], [0.1, 1.0, 0.0], [0.0015, 0.0008, 1.0]]), false), (horizon, true)] {
@@ -767,6 +790,56 @@ fn an_envelope_of_type_that_draws_nothing_maps_from_its_laid_out_box() {
     sel(&mut s, &[t]);
     let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
     assert_box(src_of(&s, e), laid, "warp");
+}
+
+/// Type that draws nothing adds no box next to other content: Make with Warp and Make with Mesh
+/// around it and a rectangle, alone or in a group, map from the rectangle.
+#[test]
+fn type_that_draws_nothing_adds_no_box_next_to_other_content() {
+    for (cmd, params) in
+        [("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 0})), ("object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}))]
+    {
+        for grouped in [false, true] {
+            let mut s = session();
+            let a = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+            let want = node(&s, a).geometric_bounds().unwrap();
+            let t = id_of(&s.execute("text.create", &json!({"x": 400, "y": 450, "text": "   ", "size": 96})).unwrap());
+            let laid = node(&s, t).geometric_bounds().unwrap();
+            assert!(laid.x1 > want.x1 && laid.y1 > want.y1, "the laid-out box {laid:?} reaches past {want:?}");
+            sel(&mut s, &[a, t]);
+            if grouped {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let layer = s.doc().unwrap().doc.layers[0].clone();
+            assert_box(live::envelope_content_bounds(&[layer]).unwrap(), want, "content bounds");
+            let e = id_of(&s.execute(cmd, &params).unwrap());
+            assert_box(src_of(&s, e), want, &format!("{cmd}, grouped: {grouped}"));
+        }
+    }
+}
+
+/// Deleting every character of enveloped type in Edit Contents leaves the envelope mapping from
+/// the rectangle beside it; with nothing beside it, from the type's laid-out box.
+#[test]
+fn edit_contents_that_empties_type_maps_from_the_other_content() {
+    for with_rect in [true, false] {
+        let mut s = session();
+        let a = with_rect.then(|| rect(&mut s, 100.0, 100.0, 200.0, 100.0));
+        let rect_box = a.map(|a| node(&s, a).geometric_bounds().unwrap());
+        let t = id_of(&s.execute("text.create", &json!({"x": 400, "y": 450, "text": "Type", "size": 96})).unwrap());
+        sel(&mut s, &a.into_iter().chain([t]).collect::<Vec<_>>());
+        let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+        s.execute("text.setText", &json!({"ids": [t.0], "text": " "})).unwrap();
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
+        let NodeKind::Envelope { content, .. } = node(&s, e).kind else { panic!("envelope") };
+        let blank = content.iter().find(|c| c.id == t).expect("the type stays");
+        assert!(matches!(&blank.kind, NodeKind::Text(tx) if tx.plain_text().trim().is_empty()), "the type was emptied");
+        let want = rect_box.unwrap_or_else(|| blank.geometric_bounds().unwrap());
+        assert_box(src_of(&s, e), want, &format!("with a rectangle: {with_rect}"));
+    }
 }
 
 /// The strikethrough bar runs to the last glyph's advance, past its outline: the envelope maps
@@ -822,7 +895,7 @@ fn type_in_layers_and_clip_groups_is_measured_by_its_glyphs() {
 /// that of the strokes past the projected laid-out box.
 #[test]
 fn stroked_type_maps_from_its_glyphs_grown_by_its_strokes() {
-    let h = vectorcraft_geom::Homography([[1.0, 0.3, 0.0], [0.1, 1.0, 0.0], [0.0015, 0.0008, 1.0]]);
+    let h = craft_geom::Homography([[1.0, 0.3, 0.0], [0.1, 1.0, 0.0], [0.0015, 0.0008, 1.0]]);
     for perspective in [false, true] {
         let mut s = session();
         let t = id_of(&s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Stroke", "size": 60})).unwrap());

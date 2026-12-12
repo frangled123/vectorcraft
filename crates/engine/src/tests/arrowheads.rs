@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, StrokeLayer, Symbol, SymbolRegistration};
-use vectorcraft_geom::{PathData, Point, SubPath};
 
 use crate::cmd::arrowheads::{self, heads_of};
 use crate::*;
@@ -108,7 +108,7 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     let band = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false)), along);
     add_symbol(&mut d, "Gradient Band", band);
     // An 8 × 4 mesh of two patches whose right one is fully transparent: a 4 × 4 head.
-    let corners = vectorcraft_doc::live::grid_points(vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
+    let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
     let points = corners
         .iter()
         .map(|&p| vectorcraft_doc::MeshPoint { p, color: Color::BLACK, opacity: if p.x > 1.0 { 0.0 } else { 1.0 }, handles: Default::default() })
@@ -132,9 +132,9 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
     assert!(near(g.x0, plain.x0) && near(g.x1, plain.x1) && near(g.y0, plain.y0) && near(g.y1, plain.y1), "the gradient stroke's outline: {g:?}");
     let framed = read.heads[6].path.to_bezpath();
-    let b = vectorcraft_geom::Shape::bounding_box(&framed);
+    let b = craft_geom::Shape::bounding_box(&framed);
     assert!((b.width() - 4.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "6 × 6 with the stroke: {b:?}");
-    assert_ne!(vectorcraft_geom::Shape::winding(&framed, Point::new(0.1, 0.1)), 0, "the clipped bar fills the middle");
+    assert_ne!(craft_geom::Shape::winding(&framed, Point::new(0.1, 0.1)), 0, "the clipped bar fills the middle");
     for h in &read.heads[3..6] {
         let b = h.path.bounds().unwrap();
         assert!((b.width() - 6.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "{}: the effect's outline: {b:?}", h.name);
@@ -202,7 +202,7 @@ fn the_arrowheads_file_is_made_opened_and_reloaded_when_saved() {
         assert!(s.execute("stroke.set", &json!({"ids": [id.0], "endArrow": flat})).is_err(), "{pts:?}");
     }
     // A lone anchor draws no segment, whatever its handles.
-    let mut lone = vectorcraft_geom::Anchor::corner(Point::new(1.0, 0.0));
+    let mut lone = craft_geom::Anchor::corner(Point::new(1.0, 0.0));
     (lone.h_in, lone.h_out) = (Point::new(0.0, 1.0), Point::new(2.0, -1.0));
     let mut handles =
         serde_json::to_value(Arrowhead::Custom(Arc::new(vectorcraft_doc::CustomArrowhead::new("Lone".into(), PathData::default())))).unwrap();
@@ -242,9 +242,8 @@ fn a_document_keeps_its_custom_heads_without_the_arrowheads_file() {
     assert_eq!(stroke(&s, id).start_arrow, Some(head.clone()));
     let inspect = s.execute("document.inspect", &json!({})).unwrap().to_string();
     assert!(inspect.contains("\"Wedge\""), "inspect names the head");
-    let ink = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let ink =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &Default::default());
     let with_head = ink(&s);
     // Saved and opened in a session that has no arrowheads file: the head is drawn the same.
     let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();
@@ -282,6 +281,87 @@ fn an_unreadable_arrowheads_file_lists_no_heads_and_says_why() {
     let mut bare = Session::new();
     assert!(bare.execute("stroke.arrowheads.edit", &json!({})).is_err());
     assert_eq!(bare.execute("stroke.arrowheads.list", &json!({})).unwrap()["file"], serde_json::Value::Null);
+}
+
+/// Automation roots that grant reading `read` alone.
+fn read_roots(read: &[&std::path::Path]) -> Arc<crate::file_access::AutomationRoots> {
+    crate::file_access::AutomationRoots::new(read, &[]).unwrap().unwrap()
+}
+
+#[test]
+fn an_agent_outside_the_arrowheads_files_folder_sees_its_file_name_alone_and_cannot_reload_it() {
+    let dir = folder("roots-list");
+    let (prefs, other) = (dir.join("prefs"), dir.join("other"));
+    std::fs::create_dir_all(&prefs).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let file = prefs.join(arrowheads::FILE_NAME);
+    std::fs::write(&file, b"not a drawing").unwrap();
+    let (file, prefs_text) = (file.to_string_lossy().to_string(), prefs.to_string_lossy().to_string());
+    let mut s = Session::new();
+    s.attach_arrowheads_file(file.clone());
+    let (outside, inside) = (read_roots(&[&other]), read_roots(&[&prefs]));
+    let list = crate::file_access::confine(Some(&outside), || s.execute("stroke.arrowheads.list", &json!({}))).unwrap();
+    assert_eq!(list["file"], serde_json::Value::Null, "{list}");
+    let error = list["error"].as_str().unwrap();
+    assert!(error.starts_with(arrowheads::FILE_NAME) && !error.contains(&prefs_text), "{error}");
+    let list = crate::file_access::confine(Some(&inside), || s.execute("stroke.arrowheads.list", &json!({}))).unwrap();
+    assert_eq!(list["file"].as_str(), Some(file.as_str()));
+    assert!(list["error"].as_str().unwrap().starts_with(&file), "{list}");
+    // A good file now: an agent outside the folder cannot have it read.
+    std::fs::write(&file, vectorcraft_format::save_file(&arrowheads::starter())).unwrap();
+    let e = crate::file_access::confine(Some(&outside), || s.execute("stroke.arrowheads.reload", &json!({}))).unwrap_err().to_string();
+    assert!(e.contains("outside the read root") && e.ends_with(arrowheads::FILE_NAME) && !e.contains(&prefs_text), "{e}");
+    let list = s.execute("stroke.arrowheads.list", &json!({})).unwrap();
+    assert!(list["arrowheads"].as_array().unwrap().is_empty() && list["error"].is_string(), "not read again: {list}");
+    let r = crate::file_access::confine(Some(&inside), || s.execute("stroke.arrowheads.reload", &json!({}))).unwrap();
+    assert_eq!(r["count"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_edits_the_arrowheads_file_only_inside_its_read_roots() {
+    let dir = folder("roots-edit");
+    let (prefs, other) = (dir.join("prefs"), dir.join("other"));
+    std::fs::create_dir_all(&other).unwrap();
+    let file = prefs.join(arrowheads::FILE_NAME).to_string_lossy().to_string();
+    let prefs_text = prefs.to_string_lossy().to_string();
+    let (mut s, _) = session_with_line();
+    s.attach_arrowheads_file(file.clone());
+    let line_doc = s.doc().unwrap().uid;
+    let outside = read_roots(&[&other]);
+    let edit = |s: &mut Session, roots: &Arc<crate::file_access::AutomationRoots>| {
+        crate::file_access::confine(Some(roots), || s.execute("stroke.arrowheads.edit", &json!({})))
+    };
+    // Refused before the folder or the file is made, or anything is opened.
+    let e = edit(&mut s, &outside).unwrap_err().to_string();
+    assert!(e.ends_with(arrowheads::FILE_NAME) && !e.contains(&prefs_text), "{e}");
+    assert!(!prefs.exists(), "no folder made");
+    assert_eq!((s.documents().len(), s.doc().unwrap().uid), (1, line_doc));
+    // From the Stroke panel menu (no roots), the file is made and opened.
+    assert_eq!(s.execute("stroke.arrowheads.edit", &json!({})).unwrap()["created"], true);
+    assert_eq!(s.documents().len(), 2);
+    // Open already: still not brought to the front for an agent outside the folder.
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert!(edit(&mut s, &outside).is_err());
+    assert_eq!((s.documents().len(), s.doc().unwrap().uid), (2, line_doc));
+    // Inside the read roots: opened under them, with its path.
+    let inside = read_roots(&[&prefs]);
+    let mut agent = Session::new();
+    agent.attach_arrowheads_file(file.clone());
+    let r = edit(&mut agent, &inside).unwrap();
+    assert_eq!((r["path"].as_str(), &r["created"]), (Some(file.as_str()), &json!(false)));
+    let st = agent.doc().unwrap();
+    assert_eq!(st.path.as_deref(), Some(file.as_str()));
+    assert!(st.opened_by.as_ref().is_some_and(|r| Arc::ptr_eq(r, &inside)), "opened under the agent's roots");
+    // A missing file inside the roots is still made first.
+    let fresh = dir.join("fresh").join(arrowheads::FILE_NAME).to_string_lossy().to_string();
+    let mut agent = Session::new();
+    agent.attach_arrowheads_file(fresh.clone());
+    let r = edit(&mut agent, &read_roots(&[&dir])).unwrap();
+    assert_eq!(r["created"], true);
+    assert!(std::path::Path::new(&fresh).is_file());
+    assert_eq!(agent.doc().unwrap().path.as_deref(), Some(fresh.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -362,4 +442,21 @@ fn a_group_used_as_the_clipping_path_adds_none_of_its_own_fills() {
     assert_eq!(read.heads.len(), 1, "{:?}", read.skipped);
     let b = read.heads[0].path.bounds().unwrap();
     assert!((b.width() - 4.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "the square alone: {b:?}");
+}
+
+/// An arrowheads file over the size limit is refused from its size: no heads are listed, and the
+/// error says why.
+#[test]
+fn an_arrowheads_file_over_the_size_limit_lists_no_heads() {
+    let dir = folder("too-big");
+    let file = dir.join(arrowheads::FILE_NAME);
+    // Sparse: no data blocks are written.
+    std::fs::File::create(&file).unwrap().set_len(arrowheads::MAX_FILE_BYTES + 1).unwrap();
+    let (mut s, _) = session_with_line();
+    s.attach_arrowheads_file(file.to_string_lossy().to_string());
+    let list = s.execute("stroke.arrowheads.list", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(list["arrowheads"], json!([]));
+    let error = list["error"].as_str().unwrap_or_default();
+    assert!(error.contains(&format!("larger than {} MB", arrowheads::MAX_FILE_BYTES >> 20)), "{list}");
 }

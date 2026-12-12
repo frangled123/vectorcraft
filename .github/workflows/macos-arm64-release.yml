@@ -63,8 +63,8 @@ jobs:
       - name: Install pinned Rust and verified public inputs
         id: inputs
         run: |
-          rustup toolchain install 1.95.0 --profile minimal --component rustfmt
-          rustup default 1.95.0
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          rustup default 1.100.0
           rustup target add aarch64-apple-darwin
           python3 packaging/fork/prepare-inputs.py "$RUNNER_TEMP/fork-inputs" 2>&1 | tee "$RUNNER_TEMP/fork-public-inputs.log"
       - name: Check formatting and embedded translations

@@ -1,4 +1,5 @@
 //! User-facing names for the independent forks. Internal command ids and file formats stay stable.
+use crate::i18n::LangExt;
 use std::borrow::Cow;
 
 pub const APP_NAME: &str = "Nodus";
@@ -69,7 +70,7 @@ pub fn link_text(command: &str) -> Option<&'static str> {
 pub fn menu_text<'a>(command: &str, value: &'a str) -> Cow<'a, str> {
     if let Some(label) = link_text(command) {
         Cow::Borrowed(label)
-    } else if command == "help.about" {
+    } else if matches!(command, "help.about" | "app.quit" | "help.discover") {
         text(value)
     } else {
         Cow::Borrowed(value)
@@ -88,6 +89,8 @@ mod tests {
             assert!(!fork_label_in(code, "Independent macOS ARM build").starts_with("Independent"));
         }
         assert_eq!(fork_label_in("fr", "Unknown text"), "Unknown text");
+        assert_eq!(menu_text("app.quit", "退出 VectorCraft"), "退出 Nodus");
+        assert_eq!(menu_text("help.discover", "VectorCraft 說明…"), "Nodus 說明…");
         assert_eq!(menu_text("file.openRecent", "PhotoCraft draft.pdf"), "PhotoCraft draft.pdf");
         assert_eq!(menu_text("presets.choose", "PhotoCraft Defaults"), "PhotoCraft Defaults");
     }
@@ -114,8 +117,9 @@ mod fork_release_tests {
     #[test]
     fn macos_declares_every_registered_interface_language() {
         let plist = include_str!("../../../packaging/macos/Info.plist.in").to_lowercase();
-        for language in &crate::i18n::LANGUAGES {
-            assert!(plist.contains(&format!("<string>{}</string>", language.code)), "{}", language.code);
+        use crate::i18n::{Lang, LangExt};
+        for language in Lang::all() {
+            assert!(plist.contains(&format!("<string>{}</string>", language.code())), "{}", language.code());
         }
     }
 }
