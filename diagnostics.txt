@@ -1,0 +1,162 @@
+fork-public-build.log
+   Compiling vectorcraft-render v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/render)
+   Compiling vectorcraft-pdf v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/pdf)
+   Compiling vectorcraft-metafile v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/metafile)
+   Compiling vectorcraft-svg v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/svg)
+   Compiling vectorcraft-eps v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/eps)
+   Compiling vectorcraft-cad v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/cad)
+   Compiling vectorcraft-cut v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/cut)
+   Compiling vectorcraft-tools v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/tools)
+   Compiling heic-rs v0.1.4
+   Compiling vectorcraft-engine v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/engine)
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling form_urlencoded v1.2.2
+   Compiling winresource v0.1.34
+   Compiling vectorcraft v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/apps/vectorcraft)
+   Compiling url v2.5.8
+   Compiling webbrowser v1.2.8
+   Compiling vectorcraft-quicklook v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/quicklook)
+   Compiling craft-nightly v0.1.0 (https://github.com/storytold/craft-libs?rev=255f53acdc3f6885a1e01e2b69473f09f94e2e62#255f53ac)
+   Compiling vectorcraft-mcp v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/mcp)
+   Compiling vectorcraft-ui-egui v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/crates/ui-egui)
+   Compiling vectorcraft-cli v0.25.4 (/Users/runner/work/vectorcraft/vectorcraft/apps/vectorcraft-cli)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `vectorcraft` (bin "vectorcraft") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 38m 59s
+Non-fat file: /var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/bin/vectorcraft is architecture: arm64
+Non-fat file: /var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/bin/vectorcraft-cli is architecture: arm64
+==> assembling /var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app
+/* com.apple.actool.compilation-results */
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/tmp.HzHGAor9yf/Assets.car
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/tmp.HzHGAor9yf/Nodus.icns
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/tmp.HzHGAor9yf/icon-info.plist
+
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app/Contents/Info.plist: OK
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app/Contents/MacOS/vectorcraft-cli: replacing existing signature
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app/Contents/MacOS/Nodus: replacing existing signature
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app: replacing existing signature
+--prepared:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/nodus-package.xlKlfE/Nodus.app/Contents/MacOS/vectorcraft-cli
+--validated:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/nodus-package.xlKlfE/Nodus.app/Contents/MacOS/vectorcraft-cli
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/Nodus.app: satisfies its Designated Requirement
+==> building /Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg
+created: /Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg
+/Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg: valid on disk
+/Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg: satisfies its Designated Requirement
+--prepared:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/nodus-package.xlKlfE/dmg-check/Nodus.app/Contents/MacOS/vectorcraft-cli
+--validated:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/nodus-package.xlKlfE/dmg-check/Nodus.app/Contents/MacOS/vectorcraft-cli
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/dmg-check/Nodus.app: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/dmg-check/Nodus.app: satisfies its Designated Requirement
+==> building /Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-cli-0.25.4-macos-aarch64.zip
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/nodus-cli-0.25.4-macos-aarch64/vectorcraft-cli: replacing existing signature
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/nodus-cli-0.25.4-macos-aarch64/vectorcraft-cli: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T//nodus-package.xlKlfE/nodus-cli-0.25.4-macos-aarch64/vectorcraft-cli: satisfies its Designated Requirement
+vectorcraft-cli 0.25.4
+==> done
+-rw-r--r--@ 1 runner  staff   255M Dec 12 11:51 /Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg
+-rw-r--r--  1 runner  staff    92M Dec 12 11:52 /Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-cli-0.25.4-macos-aarch64.zip
+
+fork-public-inputs.log
+From https://github.com/storytold/craft-fonts
+ * branch            24784f1552471dad877558495d2f3acfc50430c5 -> FETCH_HEAD
+HEAD is now at 24784f1 Merge pull request #83 from storytold/fonts/figtree-variable
+From https://github.com/storytold/craft-i18n
+ * branch            e02939ef009218e81c44e8ec001fbb7603461de4 -> FETCH_HEAD
+HEAD is now at e02939e Merge pull request #216 from storytold/sync/photocraft-12403
+Verified pinned inputs and 80 font files with OFL notices
+
+fork-public-packages.log
+/Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg: valid on disk
+/Users/runner/work/vectorcraft/vectorcraft/dist/release/nodus-0.25.4-macos-aarch64.dmg: satisfies its Designated Requirement
+expected   CRC32 $E1ED4F34
+/dev/disk31         	GUID_partition_scheme          	
+/dev/disk31s1       	Apple_HFS                      	/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount
+--prepared:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli
+--validated:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app: satisfies its Designated Requirement
+--prepared:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli
+--validated:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/Nodus: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/Nodus: satisfies its Designated Requirement
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/mount/Nodus.app/Contents/MacOS/vectorcraft-cli: satisfies its Designated Requirement
+--prepared:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/Nodus.app/Contents/MacOS/vectorcraft-cli
+--validated:/private/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/Nodus.app/Contents/MacOS/vectorcraft-cli
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/Nodus.app: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/Nodus.app: satisfies its Designated Requirement
+"disk31" ejected.
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/cli/nodus-cli-0.25.4-macos-aarch64/vectorcraft-cli: valid on disk
+/var/folders/jn/h2s6tv791h76hrvb66f711gm0000gn/T/fork-verify-ghnrau6k/cli/nodus-cli-0.25.4-macos-aarch64/vectorcraft-cli: satisfies its Designated Requirement
+nodus-0.25.4-macos-aarch64.dmg 267880574 1a04dd970222d4dde1e41ae5d7c98d2069219e581a7f4c43ed6a01a618ef66b9
+nodus-cli-0.25.4-macos-aarch64.zip 96506415 0a7383313582e60151855068486195cc17deea7da16d8eb284a663d98f152e4b
+Verified thin ARM executables, strict ad-hoc signatures, installed copy, version, icons, licences and hashes
+
+fork-public-release.log
+https://github.com/frangled123/vectorcraft/releases/tag/v0.25.4
+
+fork-public-translations.log
+test i18n::tests::menu_items_side_by_side_have_different_labels ... ok
+test i18n::tests::message_scan_decodes_rust_character_escapes ... ok
+test i18n::tests::message_scan_joins_a_literal_continued_on_the_next_line ... ok
+test i18n::tests::language_command_sets_the_preference ... ok
+test i18n::tests::message_scan_reads_error_helpers_and_variants ... ok
+test i18n::tests::message_scan_reads_locals_given_to_a_status ... ok
+test i18n::tests::message_scan_reads_map_err_closures ... ok
+test i18n::tests::message_scan_reads_messages_held_in_constants ... ok
+test i18n::tests::message_scan_reads_named_map_err_handlers ... ok
+test i18n::tests::message_scan_reads_past_raw_strings ... ok
+test i18n::tests::message_scan_reads_plugin_helpers ... ok
+test i18n::tests::message_scan_reads_raw_strings ... ok
+test i18n::tests::message_scan_reads_returns_and_tails_and_skips_locals ... ok
+test i18n::tests::message_scan_reads_script_interpreter_errors ... ok
+test i18n::tests::message_scan_reads_script_run_param_refusals ... ok
+test i18n::tests::message_scan_rejects_invalid_rust_escapes ... ok
+test i18n::tests::message_scan_skips_byte_and_c_strings ... ok
+test i18n::tests::message_scan_skips_calls_inside_string_literals ... ok
+test i18n::tests::message_scan_skips_test_modules_with_any_test_cfg ... ok
+test i18n::tests::message_translations_keep_their_english_edges ... ok
+test i18n::tests::messages_translate_in_every_complete_language ... ok
+test i18n::tests::numbered_labels_translate_the_name_before_the_number ... ok
+test i18n::tests::persian_is_offered_and_a_saved_preference_restores_it ... ok
+test i18n::tests::pickers_name_file_types_in_the_interface_language ... ok
+test i18n::tests::rows_use_the_terms_of_their_language ... ok
+test i18n::tests::save_panel_file_types_are_in_complete_catalogs ... ok
+test i18n::tests::schema_phrases_hold_what_the_schema_error_says ... ok
+test i18n::tests::script_warning_off_question_is_translated ... ok
+test i18n::tests::strings_the_ui_shows_are_in_every_complete_catalog ... ok
+test i18n::tests::fork_chinese_catalogs_cover_current_dynamic_menus_and_messages ... ok
+test i18n::tests::undo_scan_reads_raw_step_names ... ok
+test i18n::tests::unpacking_rejects_a_catalog_that_does_not_match_its_record ... ok
+test i18n::tests::the_engine_follows_the_interface_language ... ok
+test i18n::tests::message_scan_reads_constants_of_the_file_and_its_crate ... ok
+test i18n::tests::untranslated_report_checks_the_profile_question_words ... ok
+test i18n::tests::web_offers_a_language_only_when_its_scripts_have_a_face ... ok
+test i18n::tests::web_offers_arabic_with_the_served_arabic_face ... ok
+test i18n::tests::web_serves_a_face_for_every_offered_language ... ok
+test i18n::tests::untranslated_report_checks_every_message_crate ... ok
+test i18n::tests::untranslated_report ... ok
+
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 7012 filtered out; finished in 4.48s
+
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `vectorcraft-ui-egui` (lib test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 1.98s
+     Running unittests src/lib.rs (target/aarch64-apple-darwin/release/build/vectorcraft-ui-egui/b9a6f948dcddf764/out/vectorcraft_ui_egui-b9a6f948dcddf764)
+
+running 5 tests
+test branding::fork_release_tests::updates_use_the_fork_and_accept_the_packaged_artifact_stem ... ok
+test branding::tests::fork_labels_localize_without_renaming_upstream_or_user_content ... ok
+test branding::tests::product_names_change_after_translation_but_normal_text_stays_borrowed ... ok
+test branding::fork_release_tests::macos_declares_every_registered_interface_language ... ok
+test brand::tests::the_icon_is_not_the_transparent_fallback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 7062 filtered out; finished in 0.01s
+
